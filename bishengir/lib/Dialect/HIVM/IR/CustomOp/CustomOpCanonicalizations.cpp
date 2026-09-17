@@ -16,6 +16,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/IR/CustomOp/NZSoftmaxRowContract.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 
 #include "mlir/IR/PatternMatch.h"
 
@@ -71,11 +73,40 @@ struct CustomOpCanonicalizer : public OpRewritePattern<CustomOpT> {
     return failure();
   }
 };
+// The row ABI fully overwrites each output. Drop initial contents while
+// they are tensors, before fills become observable memref writes.
+struct DropNZSoftmaxOutputInitializers : public OpRewritePattern<CustomOp> {
+  using OpRewritePattern<CustomOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(CustomOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!hasNZSoftmaxRowContract(op))
+      return failure();
+    SmallVector<Value> outputs;
+    bool changed = false;
+    for (Value output : op.getOutputs()) {
+      if (output.getDefiningOp<tensor::EmptyOp>()) {
+        outputs.push_back(output);
+        continue;
+      }
+      auto type = cast<RankedTensorType>(output.getType());
+      outputs.push_back(rewriter.create<tensor::EmptyOp>(
+          op.getLoc(), type.getShape(), type.getElementType()));
+      changed = true;
+    }
+    if (!changed)
+      return failure();
+    rewriter.modifyOpInPlace(op,
+                             [&] { op.getOutputsMutable().assign(outputs); });
+    return success();
+  }
+};
 } // namespace
 
 void CustomOp::getCanonicalizationPatterns(::mlir::RewritePatternSet &results,
                                            ::mlir::MLIRContext *context) {
-  results.add<CustomOpCanonicalizer<CustomOp>>(context);
+  results.add<CustomOpCanonicalizer<CustomOp>, DropNZSoftmaxOutputInitializers>(
+      context);
 }
 
 void CustomMacroOp::getCanonicalizationPatterns(

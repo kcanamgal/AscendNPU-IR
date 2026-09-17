@@ -25,6 +25,7 @@
 #include "bishengir/Dialect/HFusion/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/Analysis/DimensionAnalyzer.h"
 #include "bishengir/Dialect/HIVM/IR/CustomOp/DistributedTransformUtils.h"
+#include "bishengir/Dialect/HIVM/IR/CustomOp/NZSoftmaxRowContract.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "bishengir/Dialect/HIVM/Transforms/BubbleUpExtractSlice/BubbleUpUtils.h"
@@ -990,7 +991,11 @@ public:
       if (isDistributedTypeCustomOp(op.getOperation()) &&
           op->getNumResults() > op.getOutputs().size())
         return failure();
-      if (!op.getGMAddrArgsIndices())
+      // Builtin canonicalization materializes an empty list for UB-only
+      // customs. Presence alone does not imply a GM side effect: guarding an
+      // NZ softmax here would skip the second AIV's independent row slice.
+      auto gmArgs = op.getGMAddrArgsIndices();
+      if (!gmArgs || gmArgs->empty())
         return failure();
     }
 
@@ -1436,11 +1441,19 @@ static bool shouldLimitAllAivToSubBlock0(ArrayRef<func::FuncOp> aivFunctions,
       }))
     return true;
 
-  // Custom ops may have side effects and variadic outs/results, and must never
-  // be cloned into the 1:2 sub-block loop.
-  // TODO: wait for sych of
+  // Only explicitly contracted NZ softmax calls may be row-partitioned.
+  // Preserve the conservative guard for every other custom operation.
   if (llvm::any_of(aivFunctions, [](func::FuncOp aivFunc) {
-        return hfusion::util::hasCustomOp(aivFunc);
+        return aivFunc
+            .walk([](Operation *op) {
+              if (auto custom = dyn_cast<hivm::CustomOp>(op))
+                return canPartitionNZSoftmaxRows(custom)
+                           ? WalkResult::advance()
+                           : WalkResult::interrupt();
+              return isa<hivm::CustomMacroOp>(op) ? WalkResult::interrupt()
+                                                  : WalkResult::advance();
+            })
+            .wasInterrupted();
       }))
     return true;
 

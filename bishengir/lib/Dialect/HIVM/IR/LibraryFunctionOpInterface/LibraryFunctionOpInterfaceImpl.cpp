@@ -1722,6 +1722,8 @@ std::string inferCustomOpMaxRank(Operation *op,
       return getIndexSelectLibraryCallName(concreteOp);
     if (concreteOp.getName() == CustomOpT::kBuiltinIndirectAtomicName)
       return getIndirectAtomicLibraryCallName(concreteOp);
+    if (concreteOp.getName() == CustomOpT::kBuiltinOnlineSoftmaxNZName)
+      return "online_softmax_nz_f32_f8e4m3fn";
     if (concreteOp.getName() == CustomOpT::kBuiltinHistogramName)
       return getHistogramLibraryCallName(concreteOp);
     if (concreteOp.getName() == CustomOpT::kBuiltinProtonGetSysCntName)

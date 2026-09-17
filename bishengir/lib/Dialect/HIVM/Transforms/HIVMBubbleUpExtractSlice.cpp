@@ -209,6 +209,7 @@ private:
     strategies.push_back(std::make_shared<ReduceBubbleUpStrategy>());
     strategies.push_back(std::make_shared<ExpandBubbleUpStrategy>());
     strategies.push_back(std::make_shared<CollapseBubbleUpStrategy>());
+    strategies.push_back(std::make_shared<NZSoftmaxBubbleUpStrategy>());
     strategies.push_back(std::make_shared<ElementwiseBubbleUpStrategy>());
     strategies.push_back(std::make_shared<LoopBubbleUpStrategy>());
     strategies.push_back(std::make_shared<LoopArgsBubbleUpStrategy>());

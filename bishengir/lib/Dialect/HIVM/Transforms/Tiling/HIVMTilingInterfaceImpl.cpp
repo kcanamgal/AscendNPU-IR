@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "bishengir/Dialect/HIVM/Transforms/HIVMTilingInterfaceImpl.h"
+#include "bishengir/Dialect/HIVM/IR/CustomOp/NZSoftmaxRowContract.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 
 #include "llvm/Support/Debug.h"
@@ -582,6 +583,104 @@ template <typename OpType> static void registerOne(MLIRContext *ctx) {
 }
 
 /// Variadic helper function.
+// NZ softmax is tiled in units of 16 complete rows, never along N.
+struct NZSoftmaxTilingInterface
+    : public TilingInterface::ExternalModel<NZSoftmaxTilingInterface,
+                                            hivm::CustomOp> {
+  SmallVector<utils::IteratorType> getLoopIteratorTypes(Operation *op) const {
+    if (!hasNZSoftmaxRowContract(cast<CustomOp>(op)))
+      return {};
+    return {utils::IteratorType::parallel};
+  }
+
+  SmallVector<Range> getIterationDomain(Operation *op, OpBuilder &b) const {
+    if (!hasNZSoftmaxRowContract(cast<CustomOp>(op)))
+      return {};
+    auto type = cast<RankedTensorType>(op->getOperand(0).getType());
+    return {{b.getIndexAttr(0), b.getIndexAttr(type.getDimSize(1)),
+             b.getIndexAttr(1)}};
+  }
+
+  LogicalResult
+  getResultTilePosition(Operation *op, OpBuilder &b, unsigned resultNumber,
+                        ArrayRef<OpFoldResult> offsets,
+                        ArrayRef<OpFoldResult> sizes,
+                        SmallVector<OpFoldResult> &resultOffsets,
+                        SmallVector<OpFoldResult> &resultSizes) const {
+    if (!hasNZSoftmaxRowContract(cast<CustomOp>(op)) || resultNumber >= 3 ||
+        offsets.size() != 1 || sizes.size() != 1)
+      return failure();
+    auto type = cast<RankedTensorType>(op->getResult(resultNumber).getType());
+    resultOffsets.assign(type.getRank(), b.getIndexAttr(0));
+    resultSizes = getAsIndexOpFoldResult(b.getContext(), type.getShape());
+    if (resultNumber == 0) {
+      resultOffsets[1] = offsets[0];
+      resultSizes[1] = sizes[0];
+    } else {
+      auto d0 = b.getAffineDimExpr(0);
+      resultOffsets[0] = affine::makeComposedFoldedAffineApply(
+          b, op->getLoc(), d0 * 16, offsets[0]);
+      resultSizes[0] = affine::makeComposedFoldedAffineApply(b, op->getLoc(),
+                                                             d0 * 16, sizes[0]);
+    }
+    return success();
+  }
+
+  FailureOr<TilingResult>
+  getTiledImplementation(Operation *operation, OpBuilder &b,
+                         ArrayRef<OpFoldResult> offsets,
+                         ArrayRef<OpFoldResult> sizes) const {
+    auto op = cast<CustomOp>(operation);
+    if (!canPartitionNZSoftmaxRows(op) || offsets.size() != 1 ||
+        sizes.size() != 1)
+      return failure();
+    int64_t blocks =
+        cast<RankedTensorType>(op.getInputs()[0].getType()).getDimSize(1);
+    if (getConstantIntValue(sizes[0]) != blocks / 2)
+      return failure();
+    if (auto offset = getConstantIntValue(offsets[0]);
+        offset && (*offset < 0 || *offset + blocks / 2 > blocks))
+      return failure();
+    SmallVector<OpFoldResult> pOffsets, pSizes, stateOffsets, stateSizes;
+    if (failed(getResultTilePosition(op, b, 0, offsets, sizes, pOffsets,
+                                     pSizes)) ||
+        failed(getResultTilePosition(op, b, 1, offsets, sizes, stateOffsets,
+                                     stateSizes)))
+      return failure();
+    SmallVector<Value> operands;
+    for (auto [i, value] : llvm::enumerate(op->getOperands())) {
+      if (i == 2) {
+        operands.push_back(value); // LUT is replicated, never row-sliced.
+        continue;
+      }
+      auto type = cast<RankedTensorType>(value.getType());
+      SmallVector<OpFoldResult> localOffsets, localSizes;
+      if (i == 0 || i == 3) {
+        localOffsets = pOffsets;
+        localSizes = getAsIndexOpFoldResult(b.getContext(), type.getShape());
+        localSizes[1] = sizes[0];
+      } else {
+        localOffsets = stateOffsets;
+        localSizes = stateSizes;
+      }
+      SmallVector<OpFoldResult> strides(type.getRank(), b.getIndexAttr(1));
+      auto slice = b.create<tensor::ExtractSliceOp>(
+          op.getLoc(), value, localOffsets, localSizes, strides);
+      slice->setAttr("to_be_bubbled_slice", b.getUnitAttr());
+      operands.push_back(slice);
+    }
+    SmallVector<Type> resultTypes;
+    for (Value output : ArrayRef<Value>(operands).drop_front(3))
+      resultTypes.push_back(output.getType());
+    OperationState state(op.getLoc(), op->getName());
+    state.addOperands(operands);
+    state.addTypes(resultTypes);
+    state.addAttributes(op->getAttrs());
+    Operation *tiled = b.create(state);
+    return TilingResult{{tiled}, SmallVector<Value>(tiled->getResults())};
+  }
+};
+
 template <typename... OpTypes> static void registerAll(MLIRContext *ctx) {
   (registerOne<OpTypes>(ctx), ...);
 }
@@ -594,6 +693,7 @@ void hivm::registerTilingInterfaceExternalModels(DialectRegistry &registry) {
         registerAll<
 #include "bishengir/Dialect/HIVM/IR/HIVMVectorOps.cpp.inc"
             >(ctx);
+        hivm::CustomOp::attachInterface<NZSoftmaxTilingInterface>(*ctx);
         registerOne<hivm::CopyOp>(ctx);
         registerOne<hivm::FixpipeOp>(ctx);
         registerOne<hivm::StoreOp>(ctx);

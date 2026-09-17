@@ -17,6 +17,7 @@
 
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/IR/CustomOp/NZSoftmaxRowContract.h"
 
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -56,6 +57,8 @@ const DenseMap<StringRef, CustomOp::BuiltinInfo> CustomOp::kBuiltins{
      BuiltinInfo{TCoreType::VECTOR, PIPE::PIPE_V, VFMode::SIMT, {0}}},
     {kBuiltinIndirectAtomicName,
      BuiltinInfo{TCoreType::VECTOR, PIPE::PIPE_V, VFMode::SIMT, {0}}},
+    {kBuiltinOnlineSoftmaxNZName,
+     BuiltinInfo{TCoreType::VECTOR, PIPE::PIPE_V, VFMode::SIMD, {}}},
     {kBuiltinHistogramName,
      BuiltinInfo{TCoreType::VECTOR, PIPE::PIPE_V, VFMode::SIMT, {}}},
     {kBuiltinProtonGetSysCntName,
@@ -683,7 +686,22 @@ void CustomMacroOp::print(OpAsmPrinter &p) {
       << ")";
 }
 
-LogicalResult CustomOp::verify() { return verifyCustomOp(*this); }
+LogicalResult CustomOp::verify() {
+  if (failed(verifyCustomOp(*this)))
+    return failure();
+  if (getName() == kBuiltinOnlineSoftmaxNZName) {
+    auto module = getOperation()->getParentOfType<ModuleOp>();
+    if (hacc::utils::hasTargetAttr(module) &&
+        !hacc::utils::isAscend910_95(module))
+      return emitOpError("online_softmax_nz requires Ascend950 (A5)");
+  }
+  if (getName() == kBuiltinOnlineSoftmaxNZName && !hasNZSoftmaxRowABI(*this))
+    return emitOpError("online_softmax_nz requires FP32 NZ16 [16,M/16,16,16] "
+                       "scores, FP32 [M] old m, i8 [256] pack indices and "
+                       "FP8 NZ32 [8,M/16,16,32] P plus FP32 [M] new m and "
+                       "block sum outputs; M must be 32, 64 or 128");
+  return success();
+}
 
 LogicalResult CustomMacroOp::verify() {
   if (failed(verifyCustomOp(*this)))
@@ -703,6 +721,20 @@ CustomMacroOp::getExtraBuffersInfo() const {
 void CustomOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  // Tensor results describe a functional call. After bufferization the same
+  // ABI reads input buffers and fully writes destinations; never hide writes
+  // behind no_side_effect, even if that legacy attribute is also present.
+  if (hasNZSoftmaxRowABI(*this)) {
+    for (OpOperand &operand : getInputsMutable())
+      if (isa<MemRefType>(operand.get().getType()))
+        effects.emplace_back(MemoryEffects::Read::get(), &operand,
+                             SideEffects::DefaultResource::get());
+    for (OpOperand &operand : getOutputsMutable())
+      if (isa<MemRefType>(operand.get().getType()))
+        effects.emplace_back(MemoryEffects::Write::get(), &operand,
+                             SideEffects::DefaultResource::get());
+    return;
+  }
   getEffectsForCustomOps(*this, effects);
 }
 

@@ -126,6 +126,9 @@ function(compile_single_cpp_to_bc cpp_with_path core_type platform_type)
         list(APPEND bisheng_args -I ${CMAKE_CURRENT_SOURCE_DIR}/include)
     endif ()
     list(APPEND bisheng_args -I ${INCLUDE_PATH})
+    foreach(template_include IN LISTS BISHENGIR_TEMPLATE_EXTRA_INCLUDE_DIRS)
+        list(APPEND bisheng_args -I "${template_include}")
+    endforeach()
     list(APPEND bisheng_args -o ${bc_name})
 
     # Conditionally append sysroot if it exists

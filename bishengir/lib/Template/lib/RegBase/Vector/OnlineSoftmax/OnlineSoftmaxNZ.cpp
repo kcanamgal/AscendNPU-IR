@@ -1,0 +1,123 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// FP32 NZ16 scores -> FP8 NZ32 probabilities, FP32 max and block sum.
+// Adapted from fa_aiv.cce: reduce across N1, broadcast per row, then
+// cast/Or/Gather. Running l and alpha are updated by the caller.
+#include "kernel_operator.h"
+#include "Utils.h"
+#include <stdint.h>
+using namespace AscendC;
+using namespace AscendC::Reg;
+
+// P is in [0,1] for finite rows. Preserve NaNs like the Triton FP8 cast;
+// the reference CCE's SAT mode maps these NaNs to zero on this device.
+constexpr CastTrait cast0 = {RegLayout::ZERO, SatMode::NO_SAT,
+                             MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+constexpr CastTrait cast1 = {RegLayout::ONE, SatMode::NO_SAT,
+                             MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
+#define PARAMS                                                                 \
+  memref_t<__ubuf__ float, 4> *scores, memref_t<__ubuf__ float, 1> *old_m,     \
+      memref_t<__ubuf__ uint8_t, 1> *pack_index,                               \
+      memref_t<__ubuf__ float8_e4m3_t, 4> *p,                                  \
+      memref_t<__ubuf__ float, 1> *new_m,                                      \
+      memref_t<__ubuf__ float, 1> *block_sum
+
+extern "C" __aicore__ __attribute__((always_inline)) void
+_mlir_ciface_online_softmax_nz_f32_f8e4m3fn(PARAMS) {
+  auto s = scores->aligned + scores->offset;
+  auto mi = old_m->aligned + old_m->offset;
+  auto po = p->aligned + p->offset;
+  auto mo = new_m->aligned + new_m->offset;
+  auto so = block_sum->aligned + block_sum->offset;
+  auto lut = pack_index->aligned + pack_index->offset;
+  const uint16_t rows = scores->sizes[1] * 16;
+  const uint16_t blocks = scores->sizes[0];
+  const uint32_t sn = scores->strides[0], sm = scores->strides[1];
+  const uint32_t pn = p->strides[0], pm = p->strides[1];
+  __VEC_SCOPE__ {
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    MaskReg bytes = CreateMask<uint8_t, MaskPattern::ALL>();
+    uint32_t count = 128;
+    MaskReg half_bytes = UpdateMask<uint8_t>(count);
+    RegTensor<uint32_t> lane, row, even, odd, oldidx, selectidx, three;
+    Arange((RegTensor<int32_t> &)lane, int32_t(0));
+    ShiftRights(row, lane, int16_t(4), all);
+    ShiftLefts(even, row, int16_t(1), all);
+    Adds(odd, even, uint32_t(1), all);
+    Duplicate(three, uint32_t(3), all);
+    And(selectidx, lane, three, all);
+    ShiftLefts(selectidx, selectidx, int16_t(4), all);
+    RegTensor<uint8_t> indices;
+    LoadAlign(indices, lut);
+    UnalignRegForStore um, us;
+    RegTensor<float> mgroup, prevm, x, xmax, mn;
+    RegTensor<float> e0, e1, sum, tmp0, tmp1, packed_state;
+    RegTensor<float8_e4m3_t> f0, f1;
+    RegTensor<uint8_t> joined, reordered;
+    for (uint16_t r = 0; r < rows; r += 8) {
+      // Eight state values -> eight groups of eight lanes (no overread).
+      LoadAlign<float, LoadDist::DIST_E2B_B32>(mgroup, mi + r);
+      for (uint16_t half = 0; half < 2; ++half) {
+        const uint16_t rr = r + half * 4;
+        const uint32_t soff = (rr / 16) * sm + (rr % 16) * 16;
+        const uint32_t pof = (rr / 16) * pm + (rr % 16) * 32;
+        ShiftLefts(oldidx, row, int16_t(3), all);
+        Adds(oldidx, oldidx, uint32_t(half * 32), all);
+        Gather(prevm, mgroup, oldidx);
+        LoadAlign(xmax, s + soff); // four rows x 16 columns, still NZ
+        for (uint16_t j = 1; j < blocks; ++j) {
+          LoadAlign(x, s + j * sn + soff);
+          Max(xmax, xmax, x, all);
+        }
+        // FP32 data blocks have 8 lanes: combine two halves of each 16-col row.
+        ReduceDataBlock<ReduceType::MAX>(xmax, xmax, all);
+        Gather(tmp0, xmax, even);
+        Gather(tmp1, xmax, odd);
+        Max(mn, tmp0, tmp1, all);
+        Max(mn, mn, prevm, all);
+        Duplicate(sum, 0.0f, all);
+        for (uint16_t j = 0; j < blocks; j += 2) {
+          LoadAlign(e0, s + j * sn + soff);
+          LoadAlign(e1, s + (j + 1) * sn + soff);
+          Sub(e0, e0, mn, all);
+          Sub(e1, e1, mn, all);
+          Exp(e0, e0, all);
+          Exp(e1, e1, all);
+          Add(sum, sum, e0, all);
+          Add(sum, sum, e1, all);
+          Cast<float8_e4m3_t, float, cast0>(f0, e0, all);
+          Cast<float8_e4m3_t, float, cast1>(f1, e1, all);
+          Or(joined, (RegTensor<uint8_t> &)f0, (RegTensor<uint8_t> &)f1, bytes);
+          Gather(reordered, joined, indices);
+          StoreAlign((__ubuf__ uint8_t *)po + (j / 2) * pn + pof, reordered,
+                     half_bytes); // four rows x 32 FP8 columns
+        }
+        ReduceDataBlock<ReduceType::SUM>(sum, sum, all);
+        Gather(tmp0, sum, even);
+        Gather(tmp1, sum, odd);
+        Add(sum, tmp0, tmp1, all);
+        Gather(packed_state, mn, selectidx);
+        StoreUnAlign(mo, packed_state, um, 4);
+        Gather(packed_state, sum, selectidx);
+        StoreUnAlign(so, packed_state, us, 4);
+      }
+    }
+    StoreUnAlignPost(mo, um, 0);
+    StoreUnAlignPost(so, us, 0);
+  }
+}

@@ -114,7 +114,7 @@ bool isNonVectorizableOp(Operation *op) {
              tensor::DimOp, tensor::ReshapeOp, tensor::InsertSliceOp,
              tensor::ExtractSliceOp, tensor::CastOp, tensor::CollapseShapeOp,
              tensor::ExpandShapeOp, tensor::ConcatOp, hivm::CopyOp,
-             hivm::CustomOp, hivm::CustomMacroOp, hivm::DebugOp, hivm::StoreOp,
+             hivm::ConvertLayoutOp, hivm::CustomOp, hivm::CustomMacroOp, hivm::DebugOp, hivm::StoreOp,
              hivm::BitcastOp, hivm::VGatherOp, hivm::SyncBlockOp, hivm::VSortOp,
              hivm::SyncBlockSetOp, hivm::SyncBlockWaitOp,
              hivm::CreateSyncBlockLockOp, hivm::SyncBlockLockOp,

@@ -180,8 +180,10 @@ static func::CallOp createLibCall(PatternRewriter &rewriter, Operation *op,
                         funcCoreType == hivm::TFuncCoreType::AIV;
     std::optional<hivm::InlineMode> inlineMode;
     if (auto customOp = dyn_cast<hivm::CustomOp>(op))
-      inlineMode =
-          customOp.getInlineMode().value_or(hivm::InlineMode::NoInline);
+      inlineMode = customOp.getInlineMode().value_or(
+          customOp.getName() == hivm::CustomOp::kBuiltinOnlineSoftmaxNZName
+              ? hivm::InlineMode::AlwaysInline
+              : hivm::InlineMode::NoInline);
     else if (auto customMacroOp = dyn_cast<hivm::CustomMacroOp>(op))
       inlineMode =
           customMacroOp.getInlineMode().value_or(hivm::InlineMode::NoInline);

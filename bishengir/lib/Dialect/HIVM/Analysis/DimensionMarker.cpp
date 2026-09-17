@@ -17,6 +17,7 @@
 
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/Analysis/DimensionAnalyzer.h"
+#include "bishengir/Dialect/HIVM/IR/CustomOp/NZSoftmaxRowContract.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/Transforms/TileAndBindSubBlock/Helper.h"
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
@@ -243,6 +244,26 @@ bool DimensionAnalyzer::processOperation(Operation *op, Value current) {
   startTransaction(op);
   auto processingResult =
       TypeSwitch<Operation *, bool>(op)
+          .Case<hivm::CustomOp>([this](auto op) {
+            if (!hasNZSoftmaxRowContract(op))
+              return false;
+            createDummyRefIfNotExist(SmallVector<Value>(op->getOperands()));
+            createDummyRefIfNotExist(SmallVector<Value>(op->getResults()));
+            auto scoreDims = getValueDimIndices(op.getInputs()[0]);
+            for (auto [i, value] : llvm::enumerate(op->getOperands())) {
+              if (i == 2)
+                continue; // The LUT has no row dimension.
+              auto dims = getValueDimIndices(value);
+              if (i == 0 || i == 3)
+                joinShape(scoreDims[1], dims[1]);
+              else
+                joinCollapser(scoreDims[1], dims[0]);
+            }
+            for (auto [output, result] :
+                 llvm::zip(op.getOutputs(), op.getResults()))
+              processValue(output, result);
+            return true;
+          })
           .Case<hivm::VBrcOp>([this](auto op) {
             processVBrcOp(op);
             return true;

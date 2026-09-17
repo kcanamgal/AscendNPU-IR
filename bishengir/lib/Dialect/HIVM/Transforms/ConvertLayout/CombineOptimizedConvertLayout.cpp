@@ -711,9 +711,17 @@ struct FoldConvertLayoutFixpipePattern
 
       rewriter.modifyOpInPlace(fixpipeOp, [&]() {
         if (fixpipeOp.getDmaMode() == FixpipeDMAMode::NZ2NZ &&
-            hacc::utils::isRegBasedArch(op->getParentOfType<ModuleOp>()) &&
-            needChannelSplit(op, fixpipeOp)) {
-          fixpipeOp.setChannelSplit(true);
+            hacc::utils::isRegBasedArch(op->getParentOfType<ModuleOp>())) {
+          // Channel splitting changes C0=16 FP32 into C0=8. A packed NZ16
+          // source must keep its physical C0 when folded directly into
+          // fixpipe, even when ROW_SPLIT independently distributes M.
+          auto srcType = dyn_cast<ShapedType>(op.getSource().getType());
+          bool keepsNZ16 =
+              srcType && srcType.hasRank() && srcType.getRank() == 4 &&
+              srcType.getDimSize(2) == 16 && srcType.getDimSize(3) == 16;
+          if (shouldEnableChannelSplit(fixpipeOp.getDstOperandType()) &&
+              !keepsNZ16)
+            fixpipeOp.setChannelSplit(true);
         }
         fixpipeOp.getSrcMutable().assign(op.getSource());
       });

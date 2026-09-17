@@ -20,6 +20,7 @@
 // https://github.com/llvm/llvm-project/blob/main/mlir/lib/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.cpp
 //===----------------------------------------------------------------------===//
 
+#include "bishengir/Dialect/HIVM/IR/CustomOp/NZSoftmaxRowContract.h"
 #include "bishengir/Dialect/HIVM/Transforms/BufferizableOpInterfaceImpl.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
@@ -292,6 +293,9 @@ struct HIVMCustomOpInterface
   bool bufferizesToMemoryRead(Operation *op, OpOperand &opOperand,
                               const AnalysisState &state) const {
     auto customOp = cast<CustomOpT>(op);
+    if (auto nz = dyn_cast<hivm::CustomOp>(op))
+      if (hasNZSoftmaxRowContract(nz))
+        return nz.isDpsInput(&opOperand);
     if (isInplaceOutputOperand(customOp, opOperand)) {
       return false;
     }

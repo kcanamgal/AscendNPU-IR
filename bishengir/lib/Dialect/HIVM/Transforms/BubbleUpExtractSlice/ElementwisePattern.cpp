@@ -17,10 +17,12 @@
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
+#include "bishengir/Dialect/HIVM/IR/CustomOp/NZSoftmaxRowContract.h"
 #include "bishengir/Dialect/HIVM/Transforms/BubbleUpExtractSlice/Pattern.h"
 #include "bishengir/Dialect/HIVM/Transforms/HIVMTilingInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Value.h"
+#include "mlir/Interfaces/TilingInterface.h"
 
 #define DEBUG_TYPE "elementwise-bubble-up-extract-slice"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -396,6 +398,114 @@ ElementwiseBubbleUpStrategy::execute(tensor::ExtractSliceOp sliceOp,
   }
 
   rewriter.eraseOp(hivmOp);
+  return success();
+}
+
+// Keep all results of a row-partitioned library call together. In particular,
+// do not independently clone a full softmax for P, m, l and alpha consumers.
+static AffineExpr getRowDifference(OpFoldResult lhs, int64_t lhsScale,
+                                   OpFoldResult rhs, int64_t rhsScale,
+                                   MLIRContext *context) {
+  SmallVector<Value> operands;
+  auto expr = [&](OpFoldResult value) -> AffineExpr {
+    if (auto constant = getConstantIntValue(value))
+      return getAffineConstantExpr(*constant, context);
+    operands.push_back(cast<Value>(value));
+    return getAffineSymbolExpr(operands.size() - 1, context);
+  };
+  auto left = expr(lhs);
+  auto right = expr(rhs);
+  auto map =
+      AffineMap::get(0, operands.size(), left * lhsScale - right * rhsScale);
+  affine::fullyComposeAffineMapAndOperands(&map, &operands);
+  affine::canonicalizeMapAndOperands(&map, &operands);
+  return simplifyAffineMap(map).getResult(0);
+}
+
+bool NZSoftmaxBubbleUpStrategy::isSupportedOperation(
+    tensor::ExtractSliceOp sliceOp) const {
+  auto op = sliceOp.getSource().getDefiningOp<CustomOp>();
+  return op && canPartitionNZSoftmaxRows(op);
+}
+
+LogicalResult
+NZSoftmaxBubbleUpStrategy::execute(tensor::ExtractSliceOp sliceOp,
+                                   PatternRewriter &rewriter) const {
+  auto op = sliceOp.getSource().getDefiningOp<CustomOp>();
+  if (!op || !canPartitionNZSoftmaxRows(op))
+    return failure();
+  int64_t blocks =
+      cast<RankedTensorType>(op.getInputs()[0].getType()).getDimSize(1);
+  SmallVector<std::pair<tensor::ExtractSliceOp, unsigned>> slices;
+  SmallVector<std::pair<annotation::MarkOp, unsigned>> marks;
+  std::optional<OpFoldResult> firstOffset;
+  int64_t firstScale = 0;
+  for (auto [i, result] : llvm::enumerate(op.getResults())) {
+    unsigned axis = i == 0 ? 1 : 0;
+    int64_t scale = i == 0 ? 16 : 1;
+    auto type = cast<RankedTensorType>(result.getType());
+    for (Operation *user : result.getUsers()) {
+      if (auto mark = dyn_cast<annotation::MarkOp>(user)) {
+        marks.emplace_back(mark, i);
+        continue;
+      }
+      auto slice = dyn_cast<tensor::ExtractSliceOp>(user);
+      if (!slice || slice.getType().getRank() != type.getRank())
+        return failure();
+      auto offsets = slice.getMixedOffsets();
+      auto sizes = slice.getMixedSizes();
+      for (unsigned d = 0; d < type.getRank(); ++d) {
+        if (getConstantIntValue(slice.getMixedStrides()[d]) != 1)
+          return failure();
+        if (d == axis) {
+          if (getConstantIntValue(sizes[d]) != blocks * 8 / scale)
+            return failure();
+        } else if (getConstantIntValue(offsets[d]) != 0 ||
+                   getConstantIntValue(sizes[d]) != type.getDimSize(d)) {
+          return failure();
+        }
+      }
+      // Require block-aligned state slices, including symbolic offsets.
+      auto rowOffset =
+          getRowDifference(offsets[axis], scale, rewriter.getIndexAttr(0), 1,
+                           rewriter.getContext());
+      if (!rowOffset.isMultipleOf(16))
+        return failure();
+      if (firstOffset) {
+        auto difference =
+            getRowDifference(*firstOffset, firstScale, offsets[axis], scale,
+                             rewriter.getContext());
+        auto constant = dyn_cast<AffineConstantExpr>(difference);
+        if (!constant || constant.getValue() != 0)
+          return failure();
+      } else {
+        firstOffset = offsets[axis];
+        firstScale = scale;
+      }
+      slices.emplace_back(slice, i);
+    }
+  }
+  if (!firstOffset)
+    return failure();
+  // All consumers agreed before any mutation: generate a single three-result
+  // call and replace all sibling slices atomically.
+  rewriter.setInsertionPoint(op);
+  auto d0 = rewriter.getAffineDimExpr(0);
+  auto blockOffset = affine::makeComposedFoldedAffineApply(
+      rewriter, op.getLoc(), (d0 * firstScale).floorDiv(16), *firstOffset);
+  auto interface = cast<TilingInterface>(op.getOperation());
+  auto tiled = interface.getTiledImplementation(
+      rewriter, {blockOffset}, {rewriter.getIndexAttr(blocks / 2)});
+  if (failed(tiled))
+    return failure();
+  for (auto [slice, i] : slices)
+    rewriter.replaceOp(slice, tiled->tiledValues[i]);
+  for (auto entry : marks) {
+    auto mark = entry.first;
+    Value replacement = tiled->tiledValues[entry.second];
+    rewriter.modifyOpInPlace(mark, [&] { mark->setOperand(0, replacement); });
+  }
+  rewriter.eraseOp(op);
   return success();
 }
 
