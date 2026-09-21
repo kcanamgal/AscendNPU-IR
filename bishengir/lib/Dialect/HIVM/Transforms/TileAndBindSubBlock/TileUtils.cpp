@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -395,14 +396,218 @@ static bool hasUnpropagatedBubblePropagator(func::FuncOp func) {
       .wasInterrupted();
 }
 
+// A sibling writer of the paired N512 root sees the down-link created when
+// the other writer tiles the allocation. Do not tile that allocation twice.
+struct ConsumePairedNZFixpipeDown : OpRewritePattern<FixpipeOp> {
+  using OpRewritePattern<FixpipeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(FixpipeOp op,
+                                PatternRewriter &rewriter) const override {
+    auto down = op.getDst().getDefiningOp<UnrealizedConversionCastOp>();
+    if (!down || !down->hasAttr(detail::kBubbleUpPropagateDown) ||
+        down.getInputs().size() != 1 || down.getNumResults() != 1 ||
+        op.getDmaMode() != FixpipeDMAMode::NZ2NZ ||
+        (op.getDualDstModeAttr() && op.getDualDstModeAttr().getDualDstMode() !=
+                                       FixpipeDualDstMode::NO_DUAL))
+      return failure();
+    auto [dim, offset, size] = detail::getTilingDimInfo(down);
+    auto oldType = dyn_cast<MemRefType>(op.getDst().getType());
+    auto view = down.getInputs()[0].getDefiningOp<memref::SubViewOp>();
+    if (!view || !oldType || dim != 1 ||
+        getConstantIntValue(offset) != 0 || getConstantIntValue(size) != 4 ||
+        oldType.getShape() != ArrayRef<int64_t>({16, 8, 16, 16}) ||
+        !(oldType.getElementType().isF32() ||
+          oldType.getElementType().isF16()) ||
+        view.getStaticSizes() != ArrayRef<int64_t>({16, 4, 16, 16}) ||
+        view.getStaticStrides() != ArrayRef<int64_t>({1, 1, 1, 1}))
+      return failure();
+    auto offsets = view.getStaticOffsets();
+    auto alloc = view.getSource().getDefiningOp<memref::AllocOp>();
+    if (!alloc || alloc.getType().getShape() !=
+                      ArrayRef<int64_t>({32, 4, 16, 16}) ||
+        !alloc.getType().getLayout().isIdentity() ||
+        getOptionalHIVMAddressSpace(alloc.getType()) != AddressSpace::UB ||
+        (offsets[0] != 0 && offsets[0] != 16) || offsets[1] != 0 ||
+        offsets[2] != 0 || offsets[3] != 0)
+      return failure();
+    auto mark = utils::getAnnotateOpWithAttr(alloc, tilghlyCoupledBufferAttr);
+    if (!mark)
+      return failure();
+    auto tiling = (*mark)->getAttrOfType<IntegerAttr>(AICAttrTilingDim);
+    auto src = dyn_cast<ShapedType>(op.getSrc().getType());
+    if (!tiling || tiling.getInt() != 1 || !src ||
+        src.getShape() != ArrayRef<int64_t>({128, 256}) ||
+        !src.getElementType().isF32())
+      return failure();
+    rewriter.modifyOpInPlace(op, [&] {
+      op.getDstMutable().assign(view.getResult());
+      op.setDualDstModeAttr(FixpipeDualDstModeAttr::get(
+          rewriter.getContext(), FixpipeDualDstMode::ROW_SPLIT));
+    });
+    if (down->use_empty())
+      rewriter.eraseOp(down);
+    return success();
+  }
+};
+
+// TA selects a whole FP16 slot before constructing its two column views.
+// Tile both roots and both writers atomically; tracing just one allocation
+// through scf.if would leave the other branch at the original row count.
+static LogicalResult tilePairedF16Selection(Value selected,
+                                            RewriterBase &rewriter) {
+  Operation *selector = selected.getDefiningOp();
+  auto selectIf = dyn_cast_or_null<scf::IfOp>(selector);
+  auto selectValue = dyn_cast_or_null<arith::SelectOp>(selector);
+  if ((!selectIf && !selectValue) ||
+      (selectIf &&
+       (selectIf.getNumResults() != 1 || !selectIf.elseBlock())))
+    return failure();
+  auto type = dyn_cast<MemRefType>(selected.getType());
+  if (!type || type.getShape() != ArrayRef<int64_t>({32, 8, 16, 16}) ||
+      !type.getElementType().isF16() || !type.getLayout().isIdentity() ||
+      getOptionalHIVMAddressSpace(type) != AddressSpace::UB)
+    return failure();
+  SmallVector<memref::AllocOp> roots;
+  SmallVector<annotation::MarkOp> marks;
+  SmallVector<int64_t> ids;
+  SmallVector<Value> selectedRoots;
+  if (selectIf) {
+    for (Block *block : {selectIf.thenBlock(), selectIf.elseBlock()}) {
+      if (!llvm::hasSingleElement(*block))
+        return failure();
+      auto yield = dyn_cast<scf::YieldOp>(block->getTerminator());
+      if (!yield || yield.getNumOperands() != 1)
+        return failure();
+      selectedRoots.push_back(yield.getOperand(0));
+    }
+  } else {
+    selectedRoots = {selectValue.getTrueValue(), selectValue.getFalseValue()};
+  }
+  for (Value root : selectedRoots) {
+    auto alloc = root.getDefiningOp<memref::AllocOp>();
+    if (!alloc || alloc.getType() != type)
+      return failure();
+    Operation *ancestor = alloc->getBlock()->findAncestorOpInBlock(*selector);
+    if (!ancestor || !alloc->isBeforeInBlock(ancestor))
+      return failure();
+    annotation::MarkOp mark;
+    for (Operation *user : alloc.getResult().getUsers()) {
+      if (user == selector || isa<scf::YieldOp>(user))
+        continue;
+      auto candidate = dyn_cast<annotation::MarkOp>(user);
+      if (!candidate || mark || candidate->getBlock() != alloc->getBlock() ||
+          !candidate->isBeforeInBlock(ancestor))
+        return failure();
+      mark = candidate;
+    }
+    auto attr = mark ? mark->getAttrOfType<HIVMTightlyCoupledBufferAttr>(
+                           tilghlyCoupledBufferAttr)
+                     : HIVMTightlyCoupledBufferAttr{};
+    auto dim = mark ? mark->getAttrOfType<IntegerAttr>(AICAttrTilingDim)
+                    : IntegerAttr{};
+    if (!attr || !attr.getId() || !dim || dim.getInt() != 1)
+      return failure();
+    roots.push_back(alloc);
+    marks.push_back(mark);
+    ids.push_back(*attr.getId());
+  }
+  if (roots[0] == roots[1] || ids[0] == ids[1] ||
+      roots[0]->getBlock() != roots[1]->getBlock())
+    return failure();
+  memref::SubViewOp halves[2];
+  FixpipeOp writers[2];
+  for (Operation *user : selected.getUsers()) {
+    auto view = dyn_cast<memref::SubViewOp>(user);
+    if (!view || !view.getResult().hasOneUse() ||
+        view->getBlock() != selector->getBlock() ||
+        !selector->isBeforeInBlock(view) ||
+        view.getStaticSizes() != ArrayRef<int64_t>({16, 8, 16, 16}) ||
+        view.getStaticStrides() != ArrayRef<int64_t>({1, 1, 1, 1}))
+      return failure();
+    auto offsets = view.getStaticOffsets();
+    if ((offsets[0] != 0 && offsets[0] != 16) || offsets[1] != 0 ||
+        offsets[2] != 0 || offsets[3] != 0)
+      return failure();
+    unsigned half = offsets[0] / 16;
+    auto fix = dyn_cast<FixpipeOp>(*view.getResult().user_begin());
+    auto src = fix ? dyn_cast<ShapedType>(fix.getSrc().getType()) : ShapedType{};
+    if (halves[half] || !fix || fix.getDst() != view.getResult() || !src ||
+        src.getShape() != ArrayRef<int64_t>({128, 256}) ||
+        !src.getElementType().isF32() ||
+        fix->getBlock() != selector->getBlock() ||
+        !view->isBeforeInBlock(fix) ||
+        fix.getDmaMode() != FixpipeDMAMode::NZ2NZ ||
+        (fix.getDualDstModeAttr() && fix.getDualDstModeAttr().getDualDstMode() !=
+                                         FixpipeDualDstMode::NO_DUAL))
+      return failure();
+    halves[half] = view;
+    writers[half] = fix;
+  }
+  if (!halves[0] || !halves[1] ||
+      !writers[0]->isBeforeInBlock(writers[1]))
+    return failure();
+
+  auto localType = MemRefType::get({32, 4, 16, 16}, type.getElementType(),
+                                  AffineMap{}, type.getMemorySpace());
+  for (unsigned i = 0; i != roots.size(); ++i) {
+    auto root = roots[i];
+    auto mark = marks[i];
+    rewriter.modifyOpInPlace(root, [&] { root.getResult().setType(localType); });
+    rewriter.modifyOpInPlace(mark, [&] {
+      mark->setAttr("tiledAlloc", rewriter.getUnitAttr());
+    });
+  }
+  rewriter.modifyOpInPlace(selector, [&] {
+    selected.setType(localType);
+  });
+  for (unsigned i = 0; i != 2; ++i) {
+    rewriter.setInsertionPoint(halves[i]);
+    auto view = rewriter.create<memref::SubViewOp>(
+        halves[i].getLoc(), selected,
+        ArrayRef<int64_t>({16 * static_cast<int64_t>(i), 0, 0, 0}),
+        ArrayRef<int64_t>({16, 4, 16, 16}), ArrayRef<int64_t>({1, 1, 1, 1}));
+    rewriter.replaceOp(halves[i], view.getResult());
+    rewriter.modifyOpInPlace(writers[i], [&] {
+      writers[i].setDualDstModeAttr(FixpipeDualDstModeAttr::get(
+          rewriter.getContext(), FixpipeDualDstMode::ROW_SPLIT));
+    });
+  }
+  return success();
+}
+
+static LogicalResult tilePairedF16Selections(func::FuncOp func) {
+  SmallVector<Value> selections;
+  func.walk([&](FixpipeOp fix) {
+    auto view = fix.getDst().getDefiningOp<memref::SubViewOp>();
+    Value selected = view ? view.getSource() : Value{};
+    if (!selected ||
+        (!selected.getDefiningOp<scf::IfOp>() &&
+         !selected.getDefiningOp<arith::SelectOp>()))
+      return;
+    auto type = dyn_cast<MemRefType>(selected.getType());
+    if (type && type.getElementType().isF16() &&
+        type.getShape() == ArrayRef<int64_t>({32, 8, 16, 16}) &&
+        !llvm::is_contained(selections, selected))
+      selections.push_back(selected);
+  });
+  IRRewriter rewriter(func.getContext());
+  for (auto selected : selections)
+    if (failed(tilePairedF16Selection(selected, rewriter)))
+      return failure(); // Existing pass backup/rollback, never a partial split.
+  return success();
+}
+
 static LogicalResult tileAndSliceOpAIC(
     func::FuncOp func,
     const DenseMap<int32_t, int64_t> &tightlyCoupledBufferToTilingDim,
     bool batchMatmul) {
   RewritePatternSet patterns(func.getContext());
+  if (failed(tilePairedF16Selections(func)))
+    return failure();
   // DetachFixpipeDstReadView is to handle the Op pattern by Preload
   // Please read UT case: trace_def_ops_fixpipe_readview_mix_aic
-  patterns.add<DetachFixpipeDstReadView>(func.getContext());
+  patterns.add<DetachFixpipeDstReadView, ConsumePairedNZFixpipeDown>(
+      func.getContext());
   patterns.add<InsertFixpipeDstPropagateUp>(
       func.getContext(), tightlyCoupledBufferToTilingDim, batchMatmul);
   patterns.add<BufferizationPropagateUpPattern,

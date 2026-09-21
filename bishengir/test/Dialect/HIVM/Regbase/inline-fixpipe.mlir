@@ -1405,6 +1405,28 @@ func.func @hoist_type_preserving_fixpipe_out_of_scf_for(
 
 // -----
 
+// Triton `.to(tl.float16)` is still arith.truncf when inline-fixpipe runs.
+// Fold it into the existing L0C->UB fixpipe instead of materializing an FP32 UB.
+// CHECK-LABEL: func.func @inline_arith_truncf_to_f16
+// CHECK-NOT: arith.truncf
+// CHECK: %[[FP:.*]] = hivm.hir.fixpipe {dma_mode = #hivm.dma_mode<nz2nd>, pre_quant = #hivm.fixpipe_pre_quant_mode<F322F16>}
+// CHECK-SAME: ins(%arg0 : tensor<16x8x16x16xf32>)
+// CHECK-SAME: outs(%{{.*}} : tensor<16x8x16x16xf16>) -> tensor<16x8x16x16xf16>
+// CHECK: return %[[FP]] : tensor<16x8x16x16xf16>
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  func.func @inline_arith_truncf_to_f16(
+      %arg0: tensor<16x8x16x16xf32>) -> tensor<16x8x16x16xf16> {
+    %dst = tensor.empty() : tensor<16x8x16x16xf32>
+    %fp = hivm.hir.fixpipe {dma_mode = #hivm.dma_mode<nz2nd>}
+        ins(%arg0 : tensor<16x8x16x16xf32>)
+        outs(%dst : tensor<16x8x16x16xf32>) -> tensor<16x8x16x16xf32>
+    %half = arith.truncf %fp : tensor<16x8x16x16xf32> to tensor<16x8x16x16xf16>
+    return %half : tensor<16x8x16x16xf16>
+  }
+}
+
+// -----
+
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // Cube init mmad is loop-carried and already fixpiped to a UB memref inside

@@ -228,6 +228,70 @@ func.func @negative_source_is_not_select(
 
 // -----
 
+func.func @vf_reuse_direct(
+    %arg0: memref<64x128xf32, #hivm.address_space<ub>>,
+    %arg1: memref<64x128xf32, #hivm.address_space<ub>>)
+    attributes {hivm.func_core_type = #hivm.func_core_type<AIV>,
+                hivm.vector_function, no_inline} {
+  %c0 = arith.constant 0 : index
+  %cst = arith.constant 0.000000e+00 : f32
+  %0 = vector.transfer_read %arg0[%c0, %c0], %cst {in_bounds = [true, true]} :
+      memref<64x128xf32, #hivm.address_space<ub>>, vector<1x64xf32>
+  vector.transfer_write %0, %arg1[%c0, %c0] {in_bounds = [true, true]} :
+      vector<1x64xf32>, memref<64x128xf32, #hivm.address_space<ub>>
+  return
+}
+
+// CHECK-LABEL: func.func @positive_loop_carried_opposite_if_forward
+// CHECK: scf.for {{.*}} iter_args(%[[ACC:[a-zA-Z0-9_]+]] =
+// CHECK: func.call @vf_reuse_direct(%[[ACC]], %[[ACC]])
+func.func @positive_loop_carried_opposite_if_forward(
+    %cond: i1, %initial: memref<64x128xf32, #hivm.address_space<ub>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %result = scf.for %i = %c0 to %c4 step %c1
+      iter_args(%acc = %initial) -> memref<64x128xf32, #hivm.address_space<ub>> {
+    %next = scf.if %cond -> memref<64x128xf32, #hivm.address_space<ub>> {
+      %dst = memref.alloc() {alignment = 64 : i64} :
+          memref<64x128xf32, #hivm.address_space<ub>>
+      func.call @vf_reuse_direct(%acc, %dst) {hivm.vector_function, no_inline} :
+          (memref<64x128xf32, #hivm.address_space<ub>>,
+           memref<64x128xf32, #hivm.address_space<ub>>) -> ()
+      scf.yield %dst : memref<64x128xf32, #hivm.address_space<ub>>
+    } else {
+      scf.yield %acc : memref<64x128xf32, #hivm.address_space<ub>>
+    }
+    scf.yield %next : memref<64x128xf32, #hivm.address_space<ub>>
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @positive_terminal_loop_result
+// CHECK: %[[RESULT:[a-zA-Z0-9_]+]] = scf.for
+// CHECK: call @vf_reuse_direct(%[[RESULT]], %[[RESULT]])
+func.func @positive_terminal_loop_result(
+    %initial: memref<64x128xf32, #hivm.address_space<ub>>,
+    %out: memref<64x128xf32, #hivm.address_space<gm>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %result = scf.for %i = %c0 to %c4 step %c1
+      iter_args(%acc = %initial) -> memref<64x128xf32, #hivm.address_space<ub>> {
+    scf.yield %acc : memref<64x128xf32, #hivm.address_space<ub>>
+  }
+  %dst = memref.alloc() {alignment = 64 : i64} :
+      memref<64x128xf32, #hivm.address_space<ub>>
+  func.call @vf_reuse_direct(%result, %dst) {hivm.vector_function, no_inline} :
+      (memref<64x128xf32, #hivm.address_space<ub>>,
+       memref<64x128xf32, #hivm.address_space<ub>>) -> ()
+  hivm.hir.store ins(%dst : memref<64x128xf32, #hivm.address_space<ub>>)
+      outs(%out : memref<64x128xf32, #hivm.address_space<gm>>)
+  return
+}
+
+// -----
+
 // CHECK-LABEL: func.func @drop_multibuffer_mark_on_store_source(
 // CHECK-NOT: hivm.multi_buffer
 // CHECK: hivm.hir.store

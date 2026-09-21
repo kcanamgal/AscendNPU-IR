@@ -21,6 +21,46 @@ func.func @no_insert_store_between_extract_and_non_vector_non_cube_user(%input_i
 }
 
 // -----
+// CHECK-LABEL: @forward_tensor1_insert_for_fixpipe
+// CHECK-NOT: alloc_workspace
+// CHECK-NOT: hivm.inserted-store
+// CHECK: %[[LHS:.*]] = tensor.extract
+// CHECK-SAME: tensor<1xf32>
+// CHECK: %[[RHS:.*]] = tensor.extract
+// CHECK-SAME: tensor<1xf32>
+// CHECK: %[[SCALE:.*]] = arith.mulf %[[LHS]], %[[RHS]] : f32
+// CHECK: hivm.hir.fixpipe
+// CHECK-SAME: quant_scale = %[[SCALE]] : f32
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+func.func @forward_tensor1_insert_for_fixpipe(
+    %lhs: tensor<1xf32>, %rhs: tensor<1xf32>,
+    %cube_lhs: tensor<16x16xf16>, %cube_rhs: tensor<16x16xf16>,
+    %dst: tensor<16x16xf16>) -> tensor<16x16xf16> {
+  %c0 = arith.constant 0 : index
+  %c16 = arith.constant 16 : index
+  %true = arith.constant true
+  %cube_init = tensor.empty() : tensor<16x16xf32>
+  %cube = hivm.hir.mmadL1
+      ins(%cube_lhs, %cube_rhs, %true, %c16, %c16, %c16
+          : tensor<16x16xf16>, tensor<16x16xf16>, i1, index, index, index)
+      outs(%cube_init : tensor<16x16xf32>) -> tensor<16x16xf32>
+  %init = tensor.empty() : tensor<1xf32>
+  %lhs_scalar = tensor.extract %lhs[%c0] : tensor<1xf32>
+  %rhs_scalar = tensor.extract %rhs[%c0] : tensor<1xf32>
+  %scale_scalar = arith.mulf %lhs_scalar, %rhs_scalar : f32
+  %scale_tensor = tensor.insert %scale_scalar into %init[%c0] : tensor<1xf32>
+  %scale = tensor.extract %scale_tensor[%c0] : tensor<1xf32>
+  %result = hivm.hir.fixpipe
+      {hivm.tcore_type = #hivm.tcore_type<CUBE>,
+       pre_quant = #hivm.fixpipe_pre_quant_mode<QF322F16_PRE>}
+      ins(%cube : tensor<16x16xf32>)
+      outs(%dst : tensor<16x16xf16>)
+      quant_scale = %scale : f32 -> tensor<16x16xf16>
+  return %result : tensor<16x16xf16>
+}
+}
+
+// -----
 // CHECK-LABEL: @insert_store_between_vector_and_cube_grandchild(
 // CHECK: %[[VEC_RESULT:.*]] = hivm.hir.vmul ins(%{{.*}}, %{{.*}} : tensor<16x16xf32>, tensor<16x16xf32>) outs(%{{.*}} : tensor<16x16xf32>) -> tensor<16x16xf32>
 // CHECK: %[[EXTRACTED:.*]] = tensor.extract %{{.*}}[{{.*}}] {{.*}} : tensor<256xf32>

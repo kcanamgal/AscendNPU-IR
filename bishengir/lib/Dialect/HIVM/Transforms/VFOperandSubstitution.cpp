@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -160,6 +161,92 @@ struct Candidate {
   memref::AllocOp dstAlloc;
 };
 
+/// Match the exact DynamicCV recurrence shape where a VF updates a loop-carried
+/// accumulator in one `scf.if` branch and the opposite branch forwards the old
+/// accumulator unchanged. Both values must have exactly the two uses described
+/// below; this is not a general block-argument reuse rule.
+static memref::AllocOp getOppositeIfForwardDst(func::CallOp call,
+                                               Value src, Value dst) {
+  auto srcArg = dyn_cast<BlockArgument>(src);
+  if (!srcArg || srcArg.getArgNumber() == 0 ||
+      !isa<scf::ForOp>(srcArg.getOwner()->getParentOp()))
+    return nullptr;
+
+  OpOperand *forwardUse = nullptr;
+  unsigned srcUseCount = 0;
+  unsigned srcCallUses = 0;
+  for (OpOperand &use : src.getUses()) {
+    ++srcUseCount;
+    if (use.getOwner() == call.getOperation()) {
+      ++srcCallUses;
+      continue;
+    }
+    if (forwardUse)
+      return nullptr;
+    forwardUse = &use;
+  }
+  if (srcUseCount != 2 || srcCallUses != 1 || !forwardUse)
+    return nullptr;
+  auto forwardYield = dyn_cast<scf::YieldOp>(forwardUse->getOwner());
+  auto ifOp = forwardYield
+                  ? dyn_cast_or_null<scf::IfOp>(forwardYield->getParentOp())
+                  : nullptr;
+  if (!ifOp || forwardUse->getOperandNumber() >= ifOp.getNumResults())
+    return nullptr;
+
+  auto dstAlloc = dst.getDefiningOp<memref::AllocOp>();
+  if (!dstAlloc)
+    return nullptr;
+  OpOperand *dstYieldUse = nullptr;
+  unsigned dstUseCount = 0;
+  unsigned dstCallUses = 0;
+  for (OpOperand &use : dst.getUses()) {
+    ++dstUseCount;
+    if (use.getOwner() == call.getOperation()) {
+      ++dstCallUses;
+      continue;
+    }
+    if (dstYieldUse)
+      return nullptr;
+    dstYieldUse = &use;
+  }
+  if (dstUseCount != 2 || dstCallUses != 1 || !dstYieldUse)
+    return nullptr;
+  auto dstYield = dyn_cast<scf::YieldOp>(dstYieldUse->getOwner());
+  if (!dstYield || dstYield->getParentOp() != ifOp.getOperation() ||
+      dstYieldUse->getOperandNumber() != forwardUse->getOperandNumber())
+    return nullptr;
+
+  Region *callBranch = nullptr;
+  for (Operation *ancestor = call.getOperation();
+       ancestor && ancestor != ifOp.getOperation();
+       ancestor = ancestor->getParentOp()) {
+    Region *region = ancestor->getParentRegion();
+    if (region == &ifOp.getThenRegion() || region == &ifOp.getElseRegion()) {
+      callBranch = region;
+      break;
+    }
+  }
+  Region *dstBranch = dstYield->getParentRegion();
+  Region *forwardBranch = forwardYield->getParentRegion();
+  if (!callBranch || callBranch != dstBranch ||
+      callBranch == forwardBranch ||
+      (forwardBranch != &ifOp.getThenRegion() &&
+       forwardBranch != &ifOp.getElseRegion()))
+    return nullptr;
+  return dstAlloc;
+}
+
+/// Match a terminal VF update of an `scf.for` result. The loop result must be
+/// dead after this call, and the destination must be a private non-escaping
+/// alloc. The callee-side reuse analysis still proves elementwise safety.
+static memref::AllocOp getTerminalLoopResultDst(Value src, Value dst) {
+  auto result = dyn_cast<OpResult>(src);
+  if (!result || !isa<scf::ForOp>(result.getOwner()) || !src.hasOneUse())
+    return nullptr;
+  return getPrivateDstAlloc(dst);
+}
+
 struct VFOperandSubstitutionPass
     : public impl::VFOperandSubstitutionBase<VFOperandSubstitutionPass> {
 
@@ -210,6 +297,17 @@ struct VFOperandSubstitutionPass
           }
 
           if (dstOperand.getType() != srcOperand.getType()) {
+            continue;
+          }
+
+          if (auto dstAlloc = getOppositeIfForwardDst(
+                  call, srcOperand, dstOperand)) {
+            candidates.push_back({call, dstIdx, srcIdx, dstAlloc});
+            continue;
+          }
+          if (auto dstAlloc = getTerminalLoopResultDst(srcOperand,
+                                                       dstOperand)) {
+            candidates.push_back({call, dstIdx, srcIdx, dstAlloc});
             continue;
           }
 
@@ -267,13 +365,23 @@ struct VFOperandSubstitutionPass
         if (dstOperand == srcOperand) {
           continue;
         }
+        if (dstOperand.getType() != srcOperand.getType()) {
+          continue;
+        }
+        if (auto dstAlloc = getOppositeIfForwardDst(
+                call, srcOperand, dstOperand)) {
+          candidates.push_back({call, dstIdx, srcIdx, dstAlloc});
+          continue;
+        }
+        if (auto dstAlloc = getTerminalLoopResultDst(srcOperand,
+                                                     dstOperand)) {
+          candidates.push_back({call, dstIdx, srcIdx, dstAlloc});
+          continue;
+        }
         // Minimal, targeted scope: only the dynamic-select source case, which
         // is exactly what static StorageEntry merge cannot handle. Normal
         // alloc-to-alloc VF reuse is left to PlanMemory untouched.
         if (!srcOperand.getDefiningOp<arith::SelectOp>()) {
-          continue;
-        }
-        if (dstOperand.getType() != srcOperand.getType()) {
           continue;
         }
         // The selected source must be consumed only by this call, so that

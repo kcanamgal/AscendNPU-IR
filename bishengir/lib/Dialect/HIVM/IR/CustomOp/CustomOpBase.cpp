@@ -696,10 +696,17 @@ LogicalResult CustomOp::verify() {
       return emitOpError("online_softmax_nz requires Ascend950 (A5)");
   }
   if (getName() == kBuiltinOnlineSoftmaxNZName && !hasNZSoftmaxRowABI(*this))
-    return emitOpError("online_softmax_nz requires FP32 NZ16 [16,M/16,16,16] "
+    return emitOpError("online_softmax_nz requires FP32 NZ16 [N1,M/16,16,16] "
                        "scores, FP32 [M] old m, i8 [256] pack indices and "
-                       "FP8 NZ32 [8,M/16,16,32] P plus FP32 [M] new m and "
-                       "block sum outputs; M must be 32, 64 or 128");
+                       "FP8 NZ32 [N1/2,M/16,16,32] P plus FP32 [M] new m and "
+                       "block sum outputs; M must be 32, 64 or 128; "
+                       "N1 must be 16 (N=256) or 32 (restricted N=512); "
+                       "N=512 memrefs require static score strides "
+                       "[16*M,256,16,1] and P strides [128*M,1024,64,1] "
+                       "in element units; dedicated bufferization must provide "
+                       "a single score slot and same-root strided P; alternatively "
+                       "N=512 accepts FP16 scores and FP16 old/new m, FP32 block "
+                       "sum, with P strides [64*M,512,32,1]");
   return success();
 }
 

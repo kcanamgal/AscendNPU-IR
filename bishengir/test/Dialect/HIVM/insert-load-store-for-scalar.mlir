@@ -1,5 +1,38 @@
 // RUN: bishengir-opt -hivm-insert-load-store-for-scalar %s -split-input-file -verify-diagnostics --canonicalize-ext | FileCheck %s
 
+// CHECK-LABEL: @forward_tensor1_insert_for_fixpipe
+// CHECK-NOT: alloc_workspace
+// CHECK-NOT: hivm.inserted-store
+// CHECK: hivm.hir.fixpipe
+// CHECK-SAME: quant_scale = %arg0 : f32
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+func.func @forward_tensor1_insert_for_fixpipe(
+    %scale: f32, %cube_lhs: tensor<16x16xf16>,
+    %cube_rhs: tensor<16x16xf16>, %src: tensor<16x8x16x16xf32>,
+    %dst: tensor<16x8x16x16xf16>) -> tensor<16x8x16x16xf16> {
+  %c0 = arith.constant 0 : index
+  %c16 = arith.constant 16 : index
+  %true = arith.constant true
+  %cube_init = tensor.empty() : tensor<16x16xf32>
+  %cube = hivm.hir.mmadL1
+      ins(%cube_lhs, %cube_rhs, %true, %c16, %c16, %c16
+          : tensor<16x16xf16>, tensor<16x16xf16>, i1, index, index, index)
+      outs(%cube_init : tensor<16x16xf32>) -> tensor<16x16xf32>
+  %init = tensor.empty() : tensor<1xf32>
+  %scale_tensor = tensor.insert %scale into %init[%c0] : tensor<1xf32>
+  %extracted = tensor.extract %scale_tensor[%c0] : tensor<1xf32>
+  %result = hivm.hir.fixpipe
+      {hivm.tcore_type = #hivm.tcore_type<CUBE>,
+       pre_quant = #hivm.fixpipe_pre_quant_mode<QF322F16_PRE>}
+      ins(%src : tensor<16x8x16x16xf32>)
+      outs(%dst : tensor<16x8x16x16xf16>)
+      quant_scale = %extracted : f32 -> tensor<16x8x16x16xf16>
+  return %result : tensor<16x8x16x16xf16>
+}
+}
+
+// -----
+
 // CHECK-LABEL: @extract_i1_for_cube_init
 // CHECK: tensor.extract
 // CHECK-SAME: tensor<16x16xi1>

@@ -22,6 +22,7 @@
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/Utils/Util.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -178,6 +179,16 @@ struct DuplicateTensorExtractForCube
     }
 
     TensorType tensorType = cast<TensorType>(originTensor.getType());
+    // A one-element tensor that was just populated from a scalar carries no
+    // cross-core payload. Keep the scalar in SSA instead of allocating a
+    // four-byte workspace indexed by the dynamic pipeline block.
+    if (tensorType.getNumElements() == 1) {
+      if (auto insertOp = dyn_cast<tensor::InsertOp>(definingOp)) {
+        rewriter.replaceOp(extractOp, insertOp.getScalar());
+        return success();
+      }
+    }
+
     auto extractCoreTypeAttr = extractOp->getAttrOfType<hivm::TCoreTypeAttr>(
         hivm::TCoreTypeAttr::name);
     if (!extractCoreTypeAttr ||

@@ -29,6 +29,7 @@
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "bishengir/Dialect/Utils/Util.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -997,20 +998,20 @@ static SmallVector<hivm::VCastOp> collectVCastChain(hivm::VCastOp firstCast) {
 static std::optional<FixpipePreQuantMode>
 getQuantModeForTypes(Type inputType, Type outputType) {
   // Candidates come from the generated pre-quant type contract. InlineFixpipe
-  // only fuses type-changing quantizing modes: a signature with several
-  // candidates (f32 -> f32 matches both NO_QUANT and QF322F32_PRE) or with
-  // only identity candidates is deliberately not fused.
+  // only fuses modes that implement the cast by themselves. Scaled modes need
+  // an explicit quant_scale and are handled by the VMul fusion path instead.
   SmallVector<FixpipePreQuantMode> candidates =
       getFixpipePreQuantCandidates(inputType, outputType);
   // NO_QUANT describes identity signatures and is not an explicit quantizing
   // fusion choice.
   llvm::erase(candidates, FixpipePreQuantMode::NO_QUANT);
+  llvm::erase_if(candidates, [](FixpipePreQuantMode mode) {
+    return mode == FixpipePreQuantMode::QF322F32_PRE ||
+           mode == FixpipePreQuantMode::QF322F16_PRE;
+  });
   if (candidates.size() != 1)
     return std::nullopt;
-  FixpipePreQuantMode mode = candidates.front();
-  if (mode == FixpipePreQuantMode::QF322F32_PRE)
-    return std::nullopt;
-  return mode;
+  return candidates.front();
 }
 
 /// True when \p inputType -> \p outputType is an integer bit-width narrowing.
@@ -1203,6 +1204,33 @@ private:
     // FixPipe followed by debugOp only, no need to inline
     if (curOp == nullptr)
       return success();
+
+    // Triton emits `.to(tl.float16)` as arith.truncf before arith-to-HIVM
+    // conversion. Fold that cast here while the fixpipe still owns the L0C->UB
+    // boundary. In particular, do not move the Cube fixpipe into a VECTOR
+    // scope: only retarget its destination and replace the cast result.
+    if (auto truncOp = dyn_cast<arith::TruncFOp>(curOp);
+        op.getFixpipeState() <= op.needFixpipePreFuse() && truncOp &&
+        truncOp.getIn() == op.getResultTensor() && !op.getQuantScale() &&
+        getElementTypeOrSelf(truncOp.getIn().getType()).isF32() &&
+        getElementTypeOrSelf(truncOp.getOut().getType()).isF16()) {
+      rewriter.setInsertionPoint(op);
+      Value fixpipeInit =
+          utils::createEmptyOp(rewriter, truncOp.getLoc(), truncOp.getOut());
+      auto quantModeAttr = FixpipePreQuantModeAttr::get(
+          rewriter.getContext(), FixpipePreQuantMode::F322F16);
+      auto newFixpipe = rewriter.create<FixpipeOp>(
+          op.getLoc(), fixpipeInit.getType(), op.getSource(), fixpipeInit,
+          op.getUnitFlagCond(), op.getDmaModeAttr(), op.getDualDstModeAttr(),
+          op.getSubBlockIdxAttr(), quantModeAttr, op.getPreReluAttr(),
+          op.getChannelSplitAttr(), op.getC0PadEnAttr(), /*quantScale=*/nullptr,
+          op.getUnitFlagModeAttr(), op.getUnitFlagGroupIdAttr());
+      rewriter.replaceOp(truncOp, newFixpipe.getResultTensor());
+      rewriter.eraseOp(op);
+      LDBG("InlineFixpipeWithArithTruncF");
+      return success();
+    }
+
     // Avoid fusing fixpipe into a VECTOR-scope store (mix AIC/AIV).
     if (isInsideVectorScope(curOp))
       return failure();

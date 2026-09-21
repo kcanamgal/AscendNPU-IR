@@ -276,12 +276,11 @@ copy_matrix_cc_to_ubuf_normal_4d_to_4d_core(
 
   // For (M,N) : nz format is n1,m1,m0,n0 with m = m1*m0, n = n1*n0
   uint16_t src_m_size = l0c->sizes[1] * l0c->sizes[2];
-  uint16_t dst_m_size = ubuf->sizes[1] * ubuf->sizes[2];
-
   uint16_t src_n_size = l0c->sizes[0] * l0c->sizes[3];
-  // We assume fully contiguous and use m,n to compute strides
-  uint16_t src_stride = src_m_size;                     // in unit of C0
-  uint16_t dst_stride = dst_m_size * FRACTAL_BLOCK_NUM; // in unit of element
+  // NZ16 inner tiles are contiguous; outer N1 may be a strided subview.
+  // L0C stride is in C0 units, UB stride in destination elements (not bytes).
+  uint16_t src_stride = l0c->strides[0] / FRACTAL_BLOCK_NUM;
+  uint32_t dst_stride = ubuf->strides[0];
 
   set_pre_quant_scale<DST_TYPE>(quant_scale);
   unit_flag_mode = resolveUnitFlagMode(unit_flag_mode, unit_flag_group_id);

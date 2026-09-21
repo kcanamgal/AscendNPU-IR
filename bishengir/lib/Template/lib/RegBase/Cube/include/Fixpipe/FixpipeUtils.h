@@ -181,6 +181,10 @@ get_quant_mode(int64_t pre_quant) {
     return QuantMode_t::F322F16;
   }
 #if defined(__DAV_C310__)
+  // Scalar FP32 -> FP16 PRE_QUANT (cfg1 bit 29). Some CANN headers do
+  // not name this hardware mode; do not fall back to F322F16 or NoQuant.
+  if (pre_quant == 32)
+    return static_cast<QuantMode_t>(32);
   if (pre_quant == static_cast<int64_t>(QuantMode_t::QF322F32_PRE)) {
     return QuantMode_t::QF322F32_PRE;
   }
@@ -578,6 +582,8 @@ DECLARE_FIXPIPE(cc, ubuf, 4, 4, float, float, normal, TransformMode::NORMAL);
 DECLARE_FIXPIPE(cc, ubuf, 4, 4, int32_t, int32_t, normal,
                 TransformMode::NORMAL);
 
+DECLARE_FIXPIPE_DUAL(cc, ubuf, 4, 4, float, half, normal,
+                     TransformMode::NORMAL);
 DECLARE_FIXPIPE_DUAL(cc, ubuf, 4, 4, float, float, normal,
                      TransformMode::NORMAL);
 DECLARE_FIXPIPE_DUAL(cc, ubuf, 4, 4, int32_t, int32_t, normal,

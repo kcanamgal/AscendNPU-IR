@@ -1430,6 +1430,16 @@ LogicalResult FixpipeOp::verify() {
   auto dmaMode = getDmaMode();
   auto dstScope = getOptionalHIVMAddressSpace(getDst().getType());
 
+  if (getPreQuant() == FixpipePreQuantMode::QF322F16_PRE) {
+    if (!isAscend950)
+      return emitOpError("QF322F16_PRE is only supported on Ascend950!");
+    if (!getSrcOperandType().getElementType().isF32() ||
+        !getDstOperandType().getElementType().isF16())
+      return emitOpError("QF322F16_PRE requires f32 source and f16 destination");
+    if (!getQuantScale() || !getQuantScale().getType().isF32())
+      return emitOpError("QF322F16_PRE requires an explicit f32 quant_scale");
+  }
+
   // NZ2DN DMA mode is only supported on Ascend950.
   if (dmaMode == FixpipeDMAMode::NZ2DN && !isAscend950) {
     return emitOpError("NZ2DN is only supported on Ascend950!");

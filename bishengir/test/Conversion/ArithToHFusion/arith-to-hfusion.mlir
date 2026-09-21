@@ -40,6 +40,21 @@ func.func @test_subi(%arg0 : tensor<6x6xi32>, %arg1 : tensor<6x6xi32>) -> tensor
 
 // -----
 
+// CHECK-LABEL: func.func @test_single_point_mulf
+// CHECK-NOT: linalg.elemwise_binary
+// CHECK: %[[LHS:.*]] = tensor.extract %arg0
+// CHECK: %[[RHS:.*]] = tensor.extract %arg1
+// CHECK: %[[MUL:.*]] = arith.mulf %[[LHS]], %[[RHS]] : f32
+// CHECK: %[[EMPTY:.*]] = tensor.empty()
+// CHECK: %[[RESULT:.*]] = tensor.insert %[[MUL]] into %[[EMPTY]]
+func.func @test_single_point_mulf(
+    %arg0: tensor<1xf32>, %arg1: tensor<1xf32>) -> tensor<1xf32> {
+  %ret = arith.mulf %arg0, %arg1 : tensor<1xf32>
+  return %ret : tensor<1xf32>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @test_mulf
 func.func @test_mulf(%arg0 : tensor<6x6xf32>, %arg1 : tensor<6x6xf32>) -> tensor<6x6xf32> {
   // CHECK:       %[[EMPTY:.*]] = tensor.empty()
@@ -679,4 +694,55 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_957b">} {
     %ule = arith.cmpi ule, %arg1, %arg2 : tensor<32xi32>
     return %ule : tensor<32xi1>
   }
+}
+
+// -----
+
+// An explicit, externally proved destination is honored without inferring
+// ownership from arbitrary tensor users.
+// CHECK-LABEL: func.func @test_explicit_destination_operand
+// CHECK: %[[MUL:.+]] = linalg.elemwise_binary {{.*}} ins(%arg0, %arg1 {{.*}}) outs(%arg0
+// CHECK: %[[ADD:.+]] = linalg.elemwise_binary {{.*}} ins(%[[MUL]], %arg2 {{.*}}) outs(%[[MUL]]
+func.func @test_explicit_destination_operand(
+    %arg0: tensor<6x6xf32>, %arg1: tensor<6x6xf32>,
+    %arg2: tensor<6x6xf32>) -> tensor<6x6xf32> {
+  %mul = arith.mulf %arg0, %arg1 {ascend.destination_operand = 0 : i64}
+      : tensor<6x6xf32>
+  %add = arith.addf %mul, %arg2 {ascend.destination_operand = 0 : i64}
+      : tensor<6x6xf32>
+  return %add : tensor<6x6xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_explicit_destination_opposite_if_forward
+// CHECK: scf.if
+// CHECK: linalg.elemwise_binary {{.*}} outs(%arg2
+// CHECK: scf.yield %arg2
+func.func @test_explicit_destination_opposite_if_forward(
+    %cond: i1, %arg0: tensor<6x6xf32>,
+    %arg1: tensor<6x6xf32>) -> tensor<6x6xf32> {
+  %result = scf.if %cond -> tensor<6x6xf32> {
+    %mul = arith.mulf %arg0, %arg1 {
+      ascend.destination_operand = 1 : i64,
+      ascend.destination_opposite_if_forward
+    } : tensor<6x6xf32>
+    scf.yield %mul : tensor<6x6xf32>
+  } else {
+    scf.yield %arg1 : tensor<6x6xf32>
+  }
+  return %result : tensor<6x6xf32>
+}
+
+// -----
+
+func.func @reject_stale_explicit_destination(
+    %arg0: tensor<6x6xf32>, %arg1: tensor<6x6xf32>,
+    %arg2: tensor<6x6xf32>) -> (tensor<6x6xf32>, tensor<6x6xf32>) {
+  // expected-error@+2 {{'arith.mulf' op requires the explicit destination to have one current use}}
+  // expected-error@+1 {{failed to legalize operation 'arith.mulf' that was explicitly marked illegal}}
+  %mul = arith.mulf %arg0, %arg1 {ascend.destination_operand = 0 : i64}
+      : tensor<6x6xf32>
+  %other = arith.addf %arg0, %arg2 : tensor<6x6xf32>
+  return %mul, %other : tensor<6x6xf32>, tensor<6x6xf32>
 }

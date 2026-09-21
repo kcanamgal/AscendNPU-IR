@@ -795,6 +795,16 @@ struct DuplicateTensorExtractForCube
     }
 
     TensorType tensorType = cast<TensorType>(originTensor.getType());
+    // Extracting the sole element just inserted into a one-element tensor is
+    // already a scalar operation. Forward that scalar directly instead of
+    // materializing a four-byte cross-core workspace transfer.
+    if (tensorType.getNumElements() == 1) {
+      if (auto insertOp = dyn_cast<tensor::InsertOp>(definingOp)) {
+        rewriter.replaceOp(extractOp, insertOp.getScalar());
+        return success();
+      }
+    }
+
     TCoreType originCoreType = getCoreType(definingOp).value();
     if (originCoreType != TCoreType::VECTOR) {
       // handle the case of direct load

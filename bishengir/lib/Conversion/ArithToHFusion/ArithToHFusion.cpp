@@ -24,6 +24,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Utils/Utils.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -42,10 +43,115 @@ using namespace mlir::hfusion;
 
 static thread_local bool isRegBasedArch{false};
 
+static bool isOppositeIfForward(Operation *op, Value destination) {
+  constexpr StringLiteral attrName =
+      "ascend.destination_opposite_if_forward";
+  if (!op->getAttrOfType<UnitAttr>(attrName))
+    return false;
+
+  OpOperand *forwardUse = nullptr;
+  unsigned useCount = 0;
+  for (OpOperand &use : destination.getUses()) {
+    ++useCount;
+    if (use.getOwner() == op)
+      continue;
+    if (forwardUse)
+      return false;
+    forwardUse = &use;
+  }
+  if (useCount != 2 || !forwardUse)
+    return false;
+  auto yield = dyn_cast<scf::YieldOp>(forwardUse->getOwner());
+  if (!yield)
+    return false;
+  auto ifOp = dyn_cast_or_null<scf::IfOp>(yield->getParentOp());
+  if (!ifOp || forwardUse->getOperandNumber() >= ifOp.getNumResults())
+    return false;
+
+  Region *opBranch = nullptr;
+  for (Operation *ancestor = op;
+       ancestor && ancestor != ifOp.getOperation();
+       ancestor = ancestor->getParentOp()) {
+    Region *region = ancestor->getParentRegion();
+    if (region == &ifOp.getThenRegion() || region == &ifOp.getElseRegion()) {
+      opBranch = region;
+      break;
+    }
+  }
+  Region *forwardBranch = yield->getParentRegion();
+  return opBranch && forwardBranch && opBranch != forwardBranch &&
+         (forwardBranch == &ifOp.getThenRegion() ||
+          forwardBranch == &ifOp.getElseRegion());
+}
+
 static bool operateOnTensors(Operation *op) {
   return llvm::all_of(op->getOperandTypes(),
                       [](Type type) { return isa<RankedTensorType>(type); });
 }
+
+static FailureOr<Value> getExplicitDestination(Operation *op) {
+  constexpr StringLiteral attrName = "ascend.destination_operand";
+  Attribute attr = op->getAttr(attrName);
+  if (!attr)
+    return Value{};
+  auto index = dyn_cast<IntegerAttr>(attr);
+  if (!index || index.getInt() < 0 ||
+      index.getInt() >= static_cast<int64_t>(op->getNumOperands()) ||
+      op->getNumResults() != 1) {
+    op->emitOpError("requires a valid integer 'ascend.destination_operand'");
+    return failure();
+  }
+  Value destination = op->getOperand(index.getInt());
+  if (destination.getType() != op->getResult(0).getType()) {
+    op->emitOpError("requires the explicit destination to match the result type");
+    return failure();
+  }
+  if (!destination.hasOneUse() && !isOppositeIfForward(op, destination)) {
+    op->emitOpError("requires the explicit destination to have one current use");
+    return failure();
+  }
+  return destination;
+}
+
+/// Keep one-element FP32 scale arithmetic scalar.  Turning tensor<1xf32>
+/// multiplication into linalg/HIVM vector arithmetic makes mixed-CV lowering
+/// communicate the four-byte result through workspace before a Cube-only
+/// consumer such as fixpipe.  Scalar arithmetic can execute with that consumer
+/// directly and needs no cross-core transfer.
+struct SinglePointTensorMulF : public OpRewritePattern<arith::MulFOp> {
+  explicit SinglePointTensorMulF(MLIRContext *ctx)
+      : OpRewritePattern<arith::MulFOp>(ctx, /*benefit=*/2) {}
+
+  LogicalResult matchAndRewrite(arith::MulFOp op,
+                                PatternRewriter &rewriter) const final {
+    if (op->hasAttr("ascend.destination_operand"))
+      return failure();
+
+    auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    auto lhsType = dyn_cast<RankedTensorType>(op.getLhs().getType());
+    auto rhsType = dyn_cast<RankedTensorType>(op.getRhs().getType());
+    if (!resultType || !lhsType || !rhsType ||
+        !resultType.getElementType().isF32() ||
+        resultType.getNumElements() != 1 || lhsType.getNumElements() != 1 ||
+        rhsType.getNumElements() != 1 ||
+        lhsType.getRank() != resultType.getRank() ||
+        rhsType.getRank() != resultType.getRank())
+      return failure();
+
+    Location loc = op.getLoc();
+    SmallVector<Value> indices;
+    for (int64_t i = 0; i < resultType.getRank(); ++i)
+      indices.push_back(rewriter.create<arith::ConstantIndexOp>(loc, 0));
+    Value lhs = rewriter.create<tensor::ExtractOp>(loc, op.getLhs(), indices);
+    Value rhs = rewriter.create<tensor::ExtractOp>(loc, op.getRhs(), indices);
+    Value scalar = rewriter.create<arith::MulFOp>(loc, lhs, rhs);
+    Value empty = tensor::createTensorEmptyOp(rewriter, loc, op.getResult());
+    Value result =
+        rewriter.create<tensor::InsertOp>(loc, scalar, empty, indices);
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
 
 template <typename UnaryOp, linalg::UnaryFn linalgFn>
 struct ElementwiseOpToLinalgUnary : public OpRewritePattern<UnaryOp> {
@@ -79,8 +185,13 @@ struct ElementwiseOpToLinalgBinary : public OpRewritePattern<BinaryOp> {
     Value lhs = op.getLhs();
     Value rhs = op.getRhs();
     SmallVector<Value> dsts;
-    if (failed(
-            tensor::getOrCreateDestinations(rewriter, op.getLoc(), op, dsts)))
+    FailureOr<Value> destination = getExplicitDestination(op);
+    if (failed(destination))
+      return failure();
+    if (*destination)
+      dsts.push_back(*destination);
+    else if (failed(
+                 tensor::getOrCreateDestinations(rewriter, op.getLoc(), op, dsts)))
       return failure();
     auto binaryAttr = rewriter.getAttr<linalg::BinaryFnAttr>(linalgFn);
     auto fnAttr = rewriter.getNamedAttr("fun", binaryAttr);
@@ -122,8 +233,13 @@ struct ElementwiseOpToHFusionBinary : public OpRewritePattern<BinaryOp> {
     Value lhs = op.getLhs();
     Value rhs = op.getRhs();
     SmallVector<Value> dsts;
-    if (failed(
-            tensor::getOrCreateDestinations(rewriter, op.getLoc(), op, dsts)))
+    FailureOr<Value> destination = getExplicitDestination(op);
+    if (failed(destination))
+      return failure();
+    if (*destination)
+      dsts.push_back(*destination);
+    else if (failed(
+                 tensor::getOrCreateDestinations(rewriter, op.getLoc(), op, dsts)))
       return failure();
     auto binaryAttr = rewriter.getAttr<hfusion::BinaryFnAttr>(hfusionFn);
     auto fnAttr = rewriter.getNamedAttr("fun", binaryAttr);
@@ -474,6 +590,7 @@ struct ConstantSplatOpToLinalgFillPattern
 
 void mlir::hfusion::populateArithToLinalgConversionPatterns(
     RewritePatternSet &patterns) {
+  patterns.add<SinglePointTensorMulF>(patterns.getContext());
   patterns.add<
       ElementwiseOpToLinalgBinary<arith::AddFOp, linalg::BinaryFn::add>,
       ElementwiseOpToLinalgBinary<arith::AddIOp, linalg::BinaryFn::add>,
