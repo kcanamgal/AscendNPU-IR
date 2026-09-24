@@ -335,9 +335,10 @@ bishengir::regbase::runRegBasePipeline(ModuleOp mod,
     return failure();
   }
 
-  // Overflow tracking: UB gets a Vector-only multi-buffer fallback; L1/L0C
-  // overflow still uses the coarse enable-auto-multi-buffer switch.
+  // Retry CC overflow without disabling UB or L1 multi-buffering.
+  // The no-l0c strategy skips only Fixpipe multi-buffer marks.
   bool hasUboverflow = false;
+  bool hasCcOverflow = false;
   MLIRContext *ctx = mod->getContext();
   mlir::DiagnosticEngine &diagEngine = ctx->getDiagEngine();
   std::vector<Diagnostic> collectedDiagnostics;
@@ -354,6 +355,9 @@ bishengir::regbase::runRegBasePipeline(ModuleOp mod,
       const std::string &msg = errStream.str();
       if (msg.find("ub overflow") != std::string::npos) {
         hasUboverflow = true;
+      }
+      if (msg.find("cc overflow") != std::string::npos) {
+        hasCcOverflow = true;
       }
     }
     collectedDiagnostics.emplace_back(std::move(diag));
@@ -383,6 +387,7 @@ bishengir::regbase::runRegBasePipeline(ModuleOp mod,
     ModuleOp hirCompileMode = mod.clone();
     bool success = true;
     hasUboverflow = false;
+    hasCcOverflow = false;
 
     if (compileFlow == CompileFlow::Mixed) {
       success = runMixedPipelines(hirCompileMode, config);
@@ -401,6 +406,16 @@ bishengir::regbase::runRegBasePipeline(ModuleOp mod,
                                              config, "buildFinalHIVMPipelines");
     }
     if (!success) {
+      if (hasCcOverflow && config.getEnableAutoMultiBuffer() &&
+          config.getLimitAutoMultiBufferOfLocalBuffer() ==
+              MultiBufferStrategy::NO_LIMIT) {
+        LDBG("cc overflow detected at attempt "
+             << (i + 1) << "/" << tryTimes << ", retry without L0C multi-buffer");
+        config.setLimitAutoMultiBufferOfLocalBuffer(
+            MultiBufferStrategy::CUBE_NO_L0C);
+        collectedDiagnostics.clear();
+        continue;
+      }
       if (hasUboverflow &&
           config.getVfFusionMode() == mlir::analysis::FusionMode::MaxParallel) {
         LDBG("ub overflow detected at attempt "
