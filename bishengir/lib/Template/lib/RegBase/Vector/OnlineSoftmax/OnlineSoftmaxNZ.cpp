@@ -161,6 +161,7 @@ _mlir_ciface_online_softmax_nz_f16_f8e4m3fn(
   const uint16_t rows = scores->sizes[1] * 16;
   const uint32_t sn = scores->strides[0], sm = scores->strides[1];
   const uint32_t pn = p->strides[0], pm = p->strides[1];
+
   __VEC_SCOPE__ {
     MaskReg halves = CreateMask<half, MaskPattern::ALL>();
     MaskReg floats = CreateMask<float, MaskPattern::ALL>();
@@ -168,54 +169,92 @@ _mlir_ciface_online_softmax_nz_f16_f8e4m3fn(
     RegTensor<uint16_t> lane, row;
     Arange((RegTensor<int16_t> &)lane, int16_t(0));
     ShiftRights(row, lane, int16_t(4), halves);
-    RegTensor<uint8_t> indices, joined, part, reordered;
+    RegTensor<uint8_t> indices;
     LoadAlign(indices, lut);
-    RegTensor<half> x0, x1, xmax, previous, mn, packed_m;
-    RegTensor<float> e0, e1, e2, e3, sum;
-    RegTensor<float8_e4m3_t> f0, f1, f2, f3;
+
+    RegTensor<half> x0_0, x1_0, x0_1, x1_1, xmax_0, xmax_1, previous, mn, packed_m;
+    RegTensor<float> e0_0, e1_0, e2_0, e3_0, e0_1, e1_1, e2_1, e3_1, sum_0, sum_1;
+    RegTensor<float8_e4m3_t> f0_0, f1_0, f2_0, f3_0, f0_1, f1_1, f2_1, f3_1;
+    RegTensor<uint8_t> joined_0, part_0, reordered_0, joined_1, part_1, reordered_1;
     UnalignRegForStore um, us;
+
     for (uint16_t r = 0; r < rows; r += 8) {
       const uint32_t soff = (r / 16) * sm + (r % 16) * 16;
-      const uint32_t pof = (r / 16) * pm + (r % 16) * 32;
-      LoadAlign(xmax, s + soff);
-      // One maximum across both 256-column halves, before any overwrite.
-      for (uint16_t j = 1; j < 32; ++j) {
-        LoadAlign(x0, s + j * sn + soff);
-        Max(xmax, xmax, x0, halves);
+      const uint32_t pof  = (r / 16) * pm + (r % 16) * 32;
+
+      LoadAlign(xmax_0, s + soff);
+      LoadAlign(xmax_1, s + 16 * sn + soff);
+      for (uint16_t k = 1; k < 16; ++k) {
+        LoadAlign(x0_0, s + k * sn + soff);
+        LoadAlign(x0_1, s + (16 + k) * sn + soff);
+        Max(xmax_0, xmax_0, x0_0, halves);
+        Max(xmax_1, xmax_1, x0_1, halves);
       }
-      ReduceDataBlock<ReduceType::MAX>(packed_m, xmax, halves);
+      Max(xmax_0, xmax_0, xmax_1, halves);
+
+      ReduceDataBlock<ReduceType::MAX>(packed_m, xmax_0, halves);
       Gather(mn, packed_m, row);
       LoadAlign<half, LoadDist::DIST_E2B_B16>(previous, mi + r);
       Max(mn, mn, previous, halves);
       ReduceDataBlock<ReduceType::MAX>(packed_m, mn, halves);
       StoreUnAlign(mo, packed_m, um, 8);
-      Duplicate(sum, 0.0f, floats);
-      for (uint16_t h = 0; h < 2; ++h) {
-        for (uint16_t j = 0; j < 16; j += 2) {
-          const uint16_t col = h * 16 + j;
-          LoadAlign(x0, s + col * sn + soff);
-          LoadAlign(x1, s + (col + 1) * sn + soff);
-          FusedExpSub<float, half, RegLayout::ZERO>(e0, x0, mn, halves);
-          FusedExpSub<float, half, RegLayout::ONE>(e2, x0, mn, halves);
-          FusedExpSub<float, half, RegLayout::ZERO>(e1, x1, mn, halves);
-          FusedExpSub<float, half, RegLayout::ONE>(e3, x1, mn, halves);
-          Add(sum, sum, e0, floats);
-          Add(sum, sum, e2, floats);
-          Add(sum, sum, e1, floats);
-          Add(sum, sum, e3, floats);
-          Cast<float8_e4m3_t, float, cast0>(f0, e0, floats);
-          Cast<float8_e4m3_t, float, f16Cast2>(f2, e2, floats);
-          Cast<float8_e4m3_t, float, cast1>(f1, e1, floats);
-          Cast<float8_e4m3_t, float, f16Cast3>(f3, e3, floats);
-          Or(joined, (RegTensor<uint8_t> &)f0, (RegTensor<uint8_t> &)f2, bytes);
-          Or(part, (RegTensor<uint8_t> &)f1, (RegTensor<uint8_t> &)f3, bytes);
-          Or(joined, joined, part, bytes);
-          Gather(reordered, joined, indices);
-          StoreAlign(po + (col / 2) * pn + pof, reordered, bytes);
-        }
+
+      Duplicate(sum_0, 0.0f, floats);
+      Duplicate(sum_1, 0.0f, floats);
+
+      for (uint16_t k = 0; k < 8; ++k) {
+        const uint16_t col0 = 2 * k;
+        const uint16_t col1 = 16 + 2 * k;
+
+        LoadAlign(x0_0, s + col0 * sn + soff);
+        LoadAlign(x1_0, s + (col0 + 1) * sn + soff);
+        LoadAlign(x0_1, s + col1 * sn + soff);
+        LoadAlign(x1_1, s + (col1 + 1) * sn + soff);
+
+        FusedExpSub<float, half, RegLayout::ZERO>(e0_0, x0_0, mn, halves);
+        FusedExpSub<float, half, RegLayout::ONE >(e2_0, x0_0, mn, halves);
+        FusedExpSub<float, half, RegLayout::ZERO>(e1_0, x1_0, mn, halves);
+        FusedExpSub<float, half, RegLayout::ONE >(e3_0, x1_0, mn, halves);
+        FusedExpSub<float, half, RegLayout::ZERO>(e0_1, x0_1, mn, halves);
+        FusedExpSub<float, half, RegLayout::ONE >(e2_1, x0_1, mn, halves);
+        FusedExpSub<float, half, RegLayout::ZERO>(e1_1, x1_1, mn, halves);
+        FusedExpSub<float, half, RegLayout::ONE >(e3_1, x1_1, mn, halves);
+
+        Add(sum_0, sum_0, e0_0, floats);
+        Add(sum_0, sum_0, e2_0, floats);
+        Add(sum_0, sum_0, e1_0, floats);
+        Add(sum_0, sum_0, e3_0, floats);
+        Add(sum_1, sum_1, e0_1, floats);
+        Add(sum_1, sum_1, e2_1, floats);
+        Add(sum_1, sum_1, e1_1, floats);
+        Add(sum_1, sum_1, e3_1, floats);
+
+        Cast<float8_e4m3_t, float, cast0   >(f0_0, e0_0, floats);
+        Cast<float8_e4m3_t, float, f16Cast2>(f2_0, e2_0, floats);
+        Cast<float8_e4m3_t, float, cast1   >(f1_0, e1_0, floats);
+        Cast<float8_e4m3_t, float, f16Cast3>(f3_0, e3_0, floats);
+        Cast<float8_e4m3_t, float, cast0   >(f0_1, e0_1, floats);
+        Cast<float8_e4m3_t, float, f16Cast2>(f2_1, e2_1, floats);
+        Cast<float8_e4m3_t, float, cast1   >(f1_1, e1_1, floats);
+        Cast<float8_e4m3_t, float, f16Cast3>(f3_1, e3_1, floats);
+
+        Or(joined_0, (RegTensor<uint8_t> &)f0_0, (RegTensor<uint8_t> &)f2_0, bytes);
+        Or(part_0,   (RegTensor<uint8_t> &)f1_0, (RegTensor<uint8_t> &)f3_0, bytes);
+        Or(joined_0, joined_0, part_0, bytes);
+        Or(joined_1, (RegTensor<uint8_t> &)f0_1, (RegTensor<uint8_t> &)f2_1, bytes);
+        Or(part_1,   (RegTensor<uint8_t> &)f1_1, (RegTensor<uint8_t> &)f3_1, bytes);
+        Or(joined_1, joined_1, part_1, bytes);
+
+        Gather(reordered_0, joined_0, indices);
+        Gather(reordered_1, joined_1, indices);
+
+        StoreAlign(po + (col0 / 2) * pn + pof, reordered_0, bytes);
+        StoreAlign(po + (col1 / 2) * pn + pof, reordered_1, bytes);
       }
-      ReduceDataBlock<ReduceType::SUM>(sum, sum, floats);
-      StoreUnAlign(so, sum, us, 8);
+
+      Add(sum_0, sum_0, sum_1, floats);
+      ReduceDataBlock<ReduceType::SUM>(sum_0, sum_0, floats);
+      StoreUnAlign(so, sum_0, us, 8);                     // block_sum
     }
     StoreUnAlignPost(mo, um, 0);
     StoreUnAlignPost(so, us, 0);
