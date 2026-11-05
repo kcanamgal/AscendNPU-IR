@@ -19,6 +19,8 @@
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "bishengir/Dialect/HIVM/Transforms/AllocToPointerCast.h"
+#include "bishengir/Dialect/HIVM/Transforms/DSaturOrderBuilder.h"
+#include "bishengir/Dialect/HIVM/Transforms/LocalInplacePlanner.h"
 #include "bishengir/Dialect/HIVM/Transforms/MemoryDisplay.h"
 #include "bishengir/Dialect/HIVM/Transforms/TcbPoolPlan.h"
 #include "bishengir/Dialect/HIVM/Utils/RegbaseUtils.h"
@@ -49,6 +51,8 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
+#include <set>
 
 #define DEBUG_TYPE "hivm-plan-memory"
 #define LDBG(X) LLVM_DEBUG(llvm::dbgs() << X)
@@ -1898,7 +1902,7 @@ bool MemPlan::IsGenKillPointReuse(BufferLifeView lifeA, BufferLifeView lifeB,
   });
 }
 
-SmallVector<ValuePair> MemPlan::GenerateInplaceList() {
+SmallVector<ValuePair> MemPlan::GenerateInplaceList(bool skipUB) {
   SmallVector<ValuePair> inplaceList;
   DenseMap<Operation *, bool> hasTouchOp;
   inplaceList.insert(inplaceList.end(), inplacePairList.begin(),
@@ -1934,6 +1938,10 @@ SmallVector<ValuePair> MemPlan::GenerateInplaceList() {
                "killBuffer should be find in bufferInfos");
         if (killBufferIter->second.ignoreInplace ||
             killBufferIter->second.memoryUnique) {
+          continue;
+        }
+        if (skipUB && genBufferIter->second.bufferScope == AddressSpace::UB &&
+            killBufferIter->second.bufferScope == AddressSpace::UB) {
           continue;
         }
         if (genBuffer == killBuffer) {
@@ -1984,6 +1992,160 @@ void MemPlan::EmitPlanMemoryFailureInfo() {
     func_.emitError() << error;
     errorInfo[space] = error;
   }
+
+  for (auto &iter : memscope2rootStorageEntry)
+    PrintSEs(iter.second);
+}
+
+void MemPlan::CollectEntries(const StorageEntry *root,
+                             SmallVector<const StorageEntry *> &entries) {
+  assert(root && "Root StorageEntry should not be null");
+  // The initial value is rootStorageEntry.
+  const StorageEntry *curEntry = root;
+  entries.push_back(curEntry);
+  int childrenNum = static_cast<int>(root->mergedChildren.size());
+  int childIdx = 0;
+  while (childIdx < childrenNum) {
+    curEntry = root->mergedChildren[childIdx];
+    entries.push_back(curEntry);
+    ++childIdx;
+  }
+}
+
+SmallVector<std::pair<int64_t, int64_t>>
+MemPlan::MergeLives(const StorageEntry *entry) {
+  SmallVector<std::pair<int64_t, int64_t>> lives;
+  entry->bufferLifeVec.forEach([&](BufferLifeView life) {
+    // Closed interval: single point [t, t] is valid.
+    if (life.allocTime <= life.freeTime)
+      lives.push_back({life.allocTime, life.freeTime});
+  });
+  llvm::sort(lives.begin(), lives.end());
+  SmallVector<std::pair<int64_t, int64_t>> merged;
+  for (auto &[s, e] : lives) {
+    // Overlap or adjacency: [0,4] and [5,8] are contiguous on the timeline.
+    if (!merged.empty() && s <= merged.back().second + 1)
+      merged.back().second = std::max(merged.back().second, e);
+    else
+      merged.push_back({s, e});
+  }
+  return merged;
+}
+
+PeakPoint MemPlan::ComputePeakPoint(const StorageEntry *rootStorageEntry) {
+  // Collect entries once; events carry entry indices.
+  SmallVector<const StorageEntry *> entries;
+  CollectEntries(rootStorageEntry, entries);
+
+  // time -> [(delta, entryIndex)]; same-time events are batched.
+  std::map<int64_t, SmallVector<std::pair<int64_t, int>>> events;
+  for (int idx = 0, n = static_cast<int>(entries.size()); idx < n; ++idx) {
+    const StorageEntry *entry = entries[idx];
+    // Empty SE occupies no shelf space.
+    if (entry->alignedConstBits == 0)
+      continue;
+    for (const auto &[start, end] : MergeLives(entry)) {
+      events[start].push_back(
+          {static_cast<int64_t>(entry->alignedConstBits), idx});
+      events[end + 1].push_back(
+          {-static_cast<int64_t>(entry->alignedConstBits), idx});
+    }
+  }
+
+  // Single sweep: record on cur > best; ties keep the earliest.
+  PeakPoint result;
+  int64_t cur = 0;
+  // Alive entry indices; ordered for stable output.
+  std::set<int> active;
+  for (const auto &[time, evts] : events) {
+    // Apply all same-time events before judging, so a same-time
+    // leave-and-enter pair is not misread.
+    for (const auto &[delta, idx] : evts) {
+      cur += delta;
+      // A segment enters; MergeLives guarantees segments never overlap,
+      // so one SE is never active twice at the same time.
+      if (delta > 0)
+        active.insert(idx);
+      else
+        // A segment leaves.
+        active.erase(idx);
+    }
+    // Strictly greater: ties keep the earliest time point.
+    if (cur > static_cast<int64_t>(result.usage)) {
+      result.time = time;
+      result.usage = static_cast<uint64_t>(cur);
+      result.activeSEs.clear();
+      result.activeSEIndices.clear();
+      // std::set iterates in ascending order.
+      for (int idx : active) {
+        result.activeSEIndices.push_back(idx);
+        result.activeSEs.push_back(entries[idx]);
+      }
+    }
+  }
+  return result;
+}
+
+const StorageEntry *
+MemPlan::GetEntryByIndex(const StorageEntry *rootStorageEntry, int idx) {
+  assert(rootStorageEntry && "Root StorageEntry should not be null");
+  if (idx == 0)
+    return rootStorageEntry;
+  assert(idx > 0 &&
+         static_cast<size_t>(idx) <= rootStorageEntry->mergedChildren.size() &&
+         "activeSEIndices entry out of range");
+  return rootStorageEntry->mergedChildren[idx - 1];
+}
+
+void MemPlan::DumpPeakPoint(const StorageEntry *rootStorageEntry,
+                            const PeakPoint &pp) {
+  for (int idx : pp.activeSEIndices) {
+    const StorageEntry *se = GetEntryByIndex(rootStorageEntry, idx);
+    LDBG("active entries[" << idx << "] bits=" << se->alignedConstBits << ", ");
+  }
+}
+
+void MemPlan::PrintSEs(StorageEntry *rootSE) {
+  bool isUb = rootSE->bufInfo->bufferScope == AddressSpace::UB;
+  if (!isUb)
+    return;
+
+  // Print overall.
+  auto bufferSpaceInfo = GetBufferSpaceInfo(rootSE->bufInfo->bufferScope);
+  size_t ubMaxBits = bufferSpaceInfo.second;
+  LDBG("ub operator begin maxBits=" << ubMaxBits << "\n");
+
+  PeakPoint pp = ComputePeakPoint(rootSE);
+  LDBG("ub peakpoint time=" << pp.time << ";ub=" << pp.usage << "\n");
+  DumpPeakPoint(rootSE, pp);
+  LDBG("\n");
+
+  // Print every element.
+  StorageEntry *curEntry = rootSE;
+  int childIdx = -1;
+  int childrenNum = static_cast<int>(rootSE->mergedChildren.size());
+  while (childIdx < childrenNum) {
+    for (auto &buffer : curEntry->inplaceBuffers) {
+      if (buffer.getDefiningOp()) {
+        if (auto allocOp = dyn_cast<memref::AllocOp>(buffer.getDefiningOp())) {
+          LDBG(allocOp.getResult() << ", ");
+        }
+      }
+    }
+    LDBG("SE(size=" << curEntry->alignedConstBits << ", multiNum="
+                    << curEntry->multiBufferNum << ",bufferLifes=");
+    curEntry->bufferLifeVec.forEach([](BufferLifeView bufferLife) {
+      LDBG("[" << bufferLife.allocTime << " , " << bufferLife.freeTime << "],");
+    });
+    LDBG(")\n");
+
+    childIdx++;
+    if (childIdx >= childrenNum) {
+      break;
+    }
+    curEntry = rootSE->mergedChildren[childIdx];
+  }
+  LDBG("ub operator end\n\n\n\n");
 }
 
 bool MemPlan::failedOnlyInUB() const {
@@ -1992,12 +2154,12 @@ bool MemPlan::failedOnlyInUB() const {
 }
 
 // Plan Memory algorithm.
-LogicalResult MemPlan::plan(bool emitErrors) {
+LogicalResult MemPlan::plan(bool emitErrors, bool useFallbackPlanner) {
   // Construct StorageEntry structure.
   GenerateStorageEntry();
   // Plan memory address.
   PlanStatus as = planMode == MemPlanMode::LOCAL_MEM_PLAN
-                      ? PlanLocalMemAddress()
+                      ? PlanLocalMemAddress(useFallbackPlanner)
                       : PlanWorkSpaceMemAddress();
   if (as == PlanStatus::PLAN_FAILED) {
     if (emitErrors) {
@@ -2508,11 +2670,11 @@ void MemPlan::UpdateMultiBufferReuseExtraOffset() {
   }
 }
 
-void MemPlan::MergeInplaceSE() {
-  // get the list of inplace value pair.
-  SmallVector<ValuePair> inplaceList = GenerateInplaceList();
-  // try to merge storage entries. genSE is replaced by KillSE.
-  for (const auto &pairIter : inplaceList) {
+void MemPlan::MergeInplaceSE() { MergeInplacePairs(GenerateInplaceList()); }
+
+void MemPlan::MergeInplacePairs(ArrayRef<ValuePair> pairs) {
+  // Try to merge storage entries. genSE is replaced by killSE.
+  for (const auto &pairIter : pairs) {
     const StorageEntry *genSE = buffer2storageEntry[pairIter.first];
     StorageEntry *killSE = buffer2storageEntry[pairIter.second];
     if (genSE == killSE) {
@@ -2642,17 +2804,19 @@ void MemPlan::GeneratePreloadReuseableSE() {
   }
 }
 
-PlanStatus MemPlan::PlanLocalMemAddress() {
+PlanStatus MemPlan::PlanLocalMemAddress(bool useFallbackPlanner) {
   dmaFirstPipelineOpt.build(func_, enableMmadL0Planning);
-  // merge from the first storage entry
-  MergeInplaceSE();
+  if (useFallbackPlanner)
+    LocalInplacePlanner(*this).run();
+  else
+    MergeInplaceSE();
   // collect local storage entry and preload's first storage entry, so this
   // should be called before ExpandMultiBufferStorageEntry.
   GeneratePreloadReuseableSE();
   ExpandMultiBufferStorageEntry();
   buildBankGraph();
   MergeSameScopeSE();
-  return PlanMemAddressOfWholeLocalBuffer();
+  return PlanMemAddressOfWholeLocalBuffer(useFallbackPlanner);
 }
 
 PlanStatus MemPlan::PlanWorkSpaceMemAddress() {
@@ -2871,9 +3035,11 @@ void MemPlan::MergeSameScopeSE() {
 }
 
 uint64_t MemPlan::PlanMemAddressForSingleLevel(StorageEntry *rootStorageEntry,
-                                               int specLevel) {
+                                               int specLevel,
+                                               bool preserveOrder) {
   size_t maxBits = UINT64_MAX;
-  rootStorageEntry = GetReorderRootStorageEntry(rootStorageEntry);
+  if (!preserveOrder)
+    rootStorageEntry = GetReorderRootStorageEntry(rootStorageEntry);
   // memory outline in a given buffer scope.
   MemBoundList outline;
   PlanRecHis history;
@@ -2918,7 +3084,7 @@ uint64_t MemPlan::PlanMemAddressForSingleLevel(StorageEntry *rootStorageEntry,
   return maxAllocBits;
 }
 
-PlanStatus MemPlan::PlanMemAddressOfWholeLocalBuffer() {
+PlanStatus MemPlan::PlanMemAddressOfWholeLocalBuffer(bool useFallbackPlanner) {
   // Start plan
   for (auto [memScope, rootStorageEntry] : memscope2rootStorageEntry) {
     assert(rootStorageEntry && "Root StorageEntry should not be null");
@@ -2933,6 +3099,7 @@ PlanStatus MemPlan::PlanMemAddressOfWholeLocalBuffer() {
       ReportMemLifeDebugInfo(rootStorageEntry);
       PlanBuffersWithoutReuse(rootStorageEntry, align);
       LDBG("\nApply no reuse plan strategy for " << memScope << " memScope\n");
+      ReportAllocatedEntryDebugInfo(rootStorageEntry, false);
       continue;
     } else if (rootStorageEntry->mergedChildren.empty()) {
       failApplyBufferInfo[memScope] = iter->second;
@@ -2943,13 +3110,19 @@ PlanStatus MemPlan::PlanMemAddressOfWholeLocalBuffer() {
     PlanRecHis history;
     SpecInfo si;
     si.specLevel = si.maxLevel;
-    // No reuse dma buffer plan
-    rootStorageEntry = GetReorderRootStorageEntry(rootStorageEntry);
+    const bool useGraphOrder =
+        useFallbackPlanner && memScope == AddressSpace::UB;
+    if (useGraphOrder) {
+      rootStorageEntry = DSaturOrderBuilder(*this).build(rootStorageEntry);
+      memscope2rootStorageEntry[memScope] = rootStorageEntry;
+    } else {
+      rootStorageEntry = GetReorderRootStorageEntry(rootStorageEntry);
+    }
     ReportMemLifeDebugInfo(rootStorageEntry);
     LDBG("\n---------Try no pipe stall plan strategy for "
          << memScope << " memScope---------\n\n");
-    auto maxAllocBits =
-        PlanMemAddressForSingleLevel(rootStorageEntry, si.maxLevel);
+    auto maxAllocBits = PlanMemAddressForSingleLevel(
+        rootStorageEntry, si.maxLevel, useGraphOrder);
     if (maxAllocBits <= maxBits) {
       ReportAllocatedEntryDebugInfo(rootStorageEntry, false);
       continue;
@@ -2995,8 +3168,8 @@ PlanStatus MemPlan::PlanMemAddressOfWholeLocalBuffer() {
         if (as == PlanStatus::PLAN_FAILED) {
           LDBG("[PlanLocal] ApplyFailStrategy -> PLAN_FAILED.\n");
           ReportAllocatedEntryDebugInfo(rootStorageEntry, true);
-          failApplyBufferInfo[memScope] =
-              PlanMemAddressForSingleLevel(rootStorageEntry, SPEC_LEVEL_0);
+          failApplyBufferInfo[memScope] = PlanMemAddressForSingleLevel(
+              rootStorageEntry, SPEC_LEVEL_0, useGraphOrder);
           return as;
         }
         LDBG("[PlanLocal] ApplyFailStrategy -> CONTINUE_PLAN "
@@ -4375,7 +4548,7 @@ public:
 
 private:
   LogicalResult validateUBCopyBankArch(ModuleOp moduleOp);
-  std::unique_ptr<MemPlan> initPlanner() const;
+  std::unique_ptr<MemPlan> initPlanner(bool disableVFReachableCheck) const;
   void markTempBufForMemoryDisplay(func::FuncOp funcOp);
 
   // Whether the current function uses standalone MMAD L0 planning. Selected
@@ -4393,11 +4566,11 @@ private:
   // Runs a single planning attempt. Writes the plan to `planned` and returns
   // Succeeded on success, Retryable when the attempt failed but can be
   // retried, and EarlyEnd when the failure is not recoverable.
-  PlanAttemptStatus planMemoryAttempt(func::FuncOp &funcOp, int attempt,
-                                      int totalAttemptCount,
-                                      TcbPoolPlan &tcbPoolPlan,
-                                      bool startTcbPoolPlan,
-                                      PlanResult &planned);
+  PlanAttemptStatus
+  planMemoryAttempt(func::FuncOp &funcOp, int randomSeed, bool isLastAttempt,
+                    TcbPoolPlan &tcbPoolPlan, bool startTcbPoolPlan,
+                    bool disableVFReachableCheck, bool useFallbackPlanner,
+                    PlanResult &planned);
 
   // Retry fallback: remove the multi-buffer marks of AIV functions in mix
   // modules, but keep those of preload local buffers.
@@ -4451,33 +4624,43 @@ PlanMemoryPass::planMemoryForFuncOp(func::FuncOp &funcOp) {
     markTempBufForMemoryDisplay(funcOp);
   }
 
+  auto moduleOp = getOperation();
+  const bool isRegBased = hacc::utils::isRegBasedArch(moduleOp);
+  const bool isAIV = queryFuncCoreType(funcOp) == TFuncCoreType::AIV;
+  const bool useUBFallback =
+      this->memMode == MemPlanMode::LOCAL_MEM_PLAN && isRegBased &&
+      funcOp
+          .walk([](memref::AllocOp alloc) {
+            return getHIVMAddressSpace(alloc.getType()) == AddressSpace::UB
+                       ? WalkResult::interrupt()
+                       : WalkResult::advance();
+          })
+          .wasInterrupted();
+  bool disableVFReachableCheck = this->disableVFReachableCheck;
+
   // Each retry stage owns one fallback, which is applied once when the stage
   // starts and stays in effect for all later stages. Within a stage, planning
   // is retried with different shuffle seeds.
+  const int retryAttempts = useUBFallback ? 1 : kDefaultAttemptsPerStage;
   SmallVector<PlanRetryStage> retryStages = {
-      // First try without applying a fallback.
-      {[](func::FuncOp &) {}, kDefaultAttemptsPerStage},
+      {[](func::FuncOp &) {}, useUBFallback ? 2 : retryAttempts},
   };
-  auto moduleOp = getOperation();
   // Only AIV functions in mix (CV) modules can drop multi-buffering.
-  if (isMixModule(moduleOp) &&
-      queryFuncCoreType(funcOp) == TFuncCoreType::AIV) {
+  if (isMixModule(moduleOp) && isAIV) {
     retryStages.push_back(
         {[this](func::FuncOp &funcOp) { disableAIVMultibuffer(funcOp); },
-         kDefaultAttemptsPerStage});
-  } else {
-    retryStages.push_back({[](func::FuncOp &) {}, kDefaultAttemptsPerStage});
+         retryAttempts});
+  } else if (!useUBFallback) {
+    retryStages.push_back({[](func::FuncOp &) {}, retryAttempts});
   }
-  // Skip the inplace pipeline-stall check on reg-based arch AIV functions
-  // as the last resort, so a later attempt can reuse buffers that the stall
-  // check refused.
-  if (hacc::utils::isRegBasedArch(moduleOp) &&
-      queryFuncCoreType(funcOp) == TFuncCoreType::AIV) {
-    retryStages.push_back(
-        {[this](func::FuncOp &) { this->disableVFReachableCheck = true; },
-         kDefaultAttemptsPerStage});
-  } else {
-    retryStages.push_back({[](func::FuncOp &) {}, kDefaultAttemptsPerStage});
+  // Disable the VF reachable check as the last resort for reg-based AIV.
+  if (isRegBased && isAIV) {
+    retryStages.push_back({[&disableVFReachableCheck](func::FuncOp &) {
+                             disableVFReachableCheck = true;
+                           },
+                           retryAttempts});
+  } else if (!useUBFallback) {
+    retryStages.push_back({[](func::FuncOp &) {}, retryAttempts});
   }
 
   TcbPoolPlan tcbPoolPlan;
@@ -4489,41 +4672,42 @@ PlanMemoryPass::planMemoryForFuncOp(func::FuncOp &funcOp) {
                            /*attemptCount=*/1});
   }
 
-  // TLA mode requires a deterministic plan: disable the fallback stages and
-  // the shuffle-seed retries, and plan exactly once.
+  // TLA mode requires a single deterministic attempt.
   if (this->enableTLAmode)
     retryStages = {{[](func::FuncOp &) {}, /*attemptCount=*/1}};
 
   int totalAttemptCount = 0;
   for (const PlanRetryStage &stage : retryStages)
     totalAttemptCount += stage.attemptCount;
-  // The current plan-memory algorithm is sensitive to the order in which
-  // some candidate buffers are considered. We retry planning with different
-  // deterministic shuffle seeds to improve the chance of finding a valid
-  // plan without making the pass behavior non-reproducible.
-  // TODO: Remove the retry loop once the plan-memory algorithm is improved
-  // to produce a stable valid plan in a single attempt.
-  // The outer loop walks the fallback stages; the inner loop retries the
-  // current stage with different shuffle seeds.
   int attempt = 0;
   PlanResult planned;
-  for (PlanRetryStage &stage : retryStages) {
+  for (auto [stageIndex, stage] : llvm::enumerate(retryStages)) {
     stage.fallback(funcOp);
     for (int trial = 0; trial < stage.attemptCount; ++trial, ++attempt) {
-      LDBG("Memory planning attempt " << attempt + 1 << "/" << totalAttemptCount
-                                      << "\n");
-      auto status = planMemoryAttempt(funcOp, attempt, totalAttemptCount,
-                                      tcbPoolPlan, startTcbPoolPlan, planned);
+      const bool useFallbackPlanner =
+          useUBFallback && attempt > 0 && !startTcbPoolPlan;
+      const int randomSeed = startTcbPoolPlan ? 0
+                             : useUBFallback  ? static_cast<int>(stageIndex)
+                                              : attempt;
+      LDBG("Memory planning attempt "
+           << attempt + 1 << "/" << totalAttemptCount << " ("
+           << (useFallbackPlanner ? "local inplace + DSATUR" : "legacy inplace")
+           << ", policy " << stageIndex + 1 << ")\n");
+      auto status = planMemoryAttempt(
+          funcOp, randomSeed, attempt == totalAttemptCount - 1, tcbPoolPlan,
+          startTcbPoolPlan, disableVFReachableCheck, useFallbackPlanner,
+          planned);
       if (status == PlanAttemptStatus::EarlyEnd)
         return std::nullopt;
-      else if (status == PlanAttemptStatus::Succeeded)
+      if (status == PlanAttemptStatus::Succeeded)
         return planned;
     }
   }
   return std::nullopt;
 }
 
-std::unique_ptr<MemPlan> PlanMemoryPass::initPlanner() const {
+std::unique_ptr<MemPlan>
+PlanMemoryPass::initPlanner(bool disableVFReachableCheck) const {
   std::unique_ptr<MemPlan> planner;
   if (planMemoryUBCopyBankMode == PlanMemoryUBCopyBankMode::OFF)
     planner = std::make_unique<MemPlan>(
@@ -4544,20 +4728,21 @@ std::unique_ptr<MemPlan> PlanMemoryPass::initPlanner() const {
 }
 
 PlanAttemptStatus PlanMemoryPass::planMemoryAttempt(
-    func::FuncOp &funcOp, int attempt, int totalAttemptCount,
-    TcbPoolPlan &tcbPoolPlan, bool startTcbPoolPlan, PlanResult &planned) {
+    func::FuncOp &funcOp, int randomSeed, bool isLastAttempt,
+    TcbPoolPlan &tcbPoolPlan, bool startTcbPoolPlan,
+    bool disableVFReachableCheck, bool useFallbackPlanner,
+    PlanResult &planned) {
 
   MemLivenessAnalysis memLiveness(
       funcOp, this->memMode, this->disableTightlyCoupledBufferReuse,
-      this->planMemoryUBCopyBankMode,
-      /*randomSeed=*/startTcbPoolPlan ? 0 : attempt, enableMmadL0Planning);
+      this->planMemoryUBCopyBankMode, randomSeed, enableMmadL0Planning);
   memLiveness.build();
   // Preserve copy and TCB metadata before pool fallback changes liveness.
   memLiveness.collectUBCopyBankCopies(startTcbPoolPlan);
   if (startTcbPoolPlan && failed(tcbPoolPlan.adaptLiveness(memLiveness)))
     return PlanAttemptStatus::EarlyEnd;
 
-  std::unique_ptr<MemPlan> planner = initPlanner();
+  std::unique_ptr<MemPlan> planner = initPlanner(disableVFReachableCheck);
   MemPlan &memPlan = *planner;
   if (failed(memPlan.InitMemSpecsFromModule(funcOp)))
     return PlanAttemptStatus::EarlyEnd;
@@ -4574,8 +4759,8 @@ PlanAttemptStatus PlanMemoryPass::planMemoryAttempt(
   memPlan.SetBankTcbRoots(std::move(memLiveness.bankTcbRoots));
   memPlan.SetPreloadBufferReuseableInfo(memLiveness.preloadBufferReuseableInfo);
 
-  bool isLastAttempt = attempt == totalAttemptCount - 1;
-  if (succeeded(memPlan.plan(/*emitErrors=*/isLastAttempt))) {
+  if (succeeded(
+          memPlan.plan(/*emitErrors=*/isLastAttempt, useFallbackPlanner))) {
     if (startTcbPoolPlan)
       tcbPoolPlan.recordPlan(getOperation());
     if (memPlan.enableMemoryDisplay) {

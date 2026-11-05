@@ -40,6 +40,7 @@
 
 #include <list>
 #include <random>
+#include <utility>
 
 namespace mlir {
 namespace hivm {
@@ -213,6 +214,20 @@ struct StorageEntry {
   /// Conflict-memo id, assigned at construction from the owning MemPlan's
   /// id counter; unique per MemPlan instance, never reused.
   const EntryMemoId memoId;
+};
+
+/// Result of the peak query.
+struct PeakPoint {
+  /// Time point where peak usage occurs (earliest one on ties).
+  int64_t time = -1;
+  /// Memory usage (in bits) at that time point. The usage holds from
+  /// `time` until the next event point.
+  uint64_t usage = 0;
+  /// All StorageEntries alive at that time point.
+  SmallVector<const StorageEntry *> activeSEs;
+  /// Indices of those SEs in the collected entries list:
+  /// 0 is the root, k >= 1 is mergedChildren[k - 1].
+  SmallVector<int> activeSEIndices;
 };
 
 struct MemoryBound {
@@ -726,11 +741,14 @@ public:
 
   virtual ~MemPlan() = default;
 
-  LogicalResult plan(bool emitErrors = true);
+  LogicalResult plan(bool emitErrors = true, bool useFallbackPlanner = false);
   /// Report whether allocation failed only in UB.
   bool failedOnlyInUB() const;
   /// Emit final allocation diagnostics and populate memory-display errors.
   void EmitPlanMemoryFailureInfo();
+
+  /// Print detailed SEs.
+  void PrintSEs(StorageEntry *rootSE);
 
   /// Get buffer2Offsets
   inline Buffer2Offsets GetBuffer2Offsets() { return buffer2Offsets; }
@@ -873,7 +891,7 @@ private:
   void GenerateStorageEntry();
 
   /// Prepare the memref.alloc plan.
-  PlanStatus PlanLocalMemAddress();
+  PlanStatus PlanLocalMemAddress(bool useFallbackPlanner);
 
   /// Prepare the memrefExt.alloc_workspace plan.
   PlanStatus PlanWorkSpaceMemAddress();
@@ -899,12 +917,18 @@ private:
   /// merge all storage entry which can be inplaced.
   void MergeInplaceSE();
 
+  /// Merge a preselected set of inplace value pairs.
+  void MergeInplacePairs(ArrayRef<ValuePair> pairs);
+
+  struct LocalInplacePlanner;
+  struct DSaturOrderBuilder;
+
   /// Start plan.
-  PlanStatus PlanMemAddressOfWholeLocalBuffer();
+  PlanStatus PlanMemAddressOfWholeLocalBuffer(bool useFallbackPlanner);
 
   /// Plan memory for single spaceLevel and return maxAllocBits
   uint64_t PlanMemAddressForSingleLevel(StorageEntry *rootStorageEntry,
-                                        int specLevel);
+                                        int specLevel, bool preserveOrder);
 
   /// Adjust the allocation order of rootStoreEntry to prioritize the allocation
   /// of buffers corresponding to DMA.
@@ -1101,7 +1125,10 @@ private:
   void InitReachableMap(const SmallVector<ValuePair> &inplaceList);
 
   /// generate inplace list by some rules
-  SmallVector<ValuePair> GenerateInplaceList();
+  SmallVector<ValuePair> GenerateInplaceList(bool skipUB = false);
+
+  /// Collect every legal optional inplace pair without selecting merges.
+  SmallVector<ValuePair> GenerateAllCandidateInplaceList();
 
   /// True when `op` can inplace `gen` onto `kill`.
   /// A buffer marked ignoreInplace has an incomplete lifetime and is never
@@ -1202,6 +1229,46 @@ private:
 
   /// Check inplaced buffer contained in preloadBuffer2Life
   bool IsPreloadStorageEntry(const StorageEntry *storageEntry);
+
+  /// Collect the root StorageEntry and its direct children, in the same
+  /// order the planner itself walks them (see the curEntry loop in
+  /// PlanMemAddressOfWholeLocalBuffer): root first, then children by
+  /// index. NOTE: the planner maintains a flat structure - children
+  /// never have children of their own. The assert catches violations
+  /// early.
+  void CollectEntries(const StorageEntry *root,
+                      SmallVector<const StorageEntry *> &entries);
+
+  /// Merge all life intervals of one SE into disjoint union segments
+  /// (closed intervals [start, end]). An SE is one contiguous address
+  /// block: its alignedConstBits is counted only once per point in
+  /// time even when several of its buffers' lives overlap.
+  SmallVector<std::pair<int64_t, int64_t>>
+  MergeLives(const StorageEntry *entry);
+
+  /// Returns the time point with the highest memory usage (earliest
+  /// one on ties), the usage at that time, and all StorageEntries
+  /// alive then - both as pointers and as indices into the entries
+  /// list built by CollectEntries (0 = root, k = mergedChildren[k - 1]).
+  ///
+  /// Algorithm: sweep line over difference events. Each closed life
+  /// segment [start, end] of an SE contributes +alignedConstBits at
+  /// `start` and -alignedConstBits at `end + 1` (the SE still occupies
+  /// memory on its freeTime). While sweeping, the current usage and
+  /// the set of alive SE indices are maintained together, so the peak
+  /// point and its "occupant list" come out in a single pass.
+  PeakPoint ComputePeakPoint(const StorageEntry *rootStorageEntry);
+
+  /// Map an entry index (as stored in PeakPoint::activeSEIndices) back
+  /// to its StorageEntry. Index contract: 0 is the root; k >= 1 is
+  /// mergedChildren[k - 1], i.e. main-loop childIdx == k - 1.
+  const StorageEntry *GetEntryByIndex(const StorageEntry *rootStorageEntry,
+                                      int idx);
+
+  /// Dump the peak point: peak time, usage, and every active SE
+  /// resolved from activeSEIndices (index, main-loop childIdx, size,
+  /// lifetimes).
+  void DumpPeakPoint(const StorageEntry *rootStorageEntry, const PeakPoint &pp);
 
   /// Build the bank graph and resolve statically incompatible constraints.
   virtual void buildBankGraph() {}
