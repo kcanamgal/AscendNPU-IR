@@ -38,6 +38,27 @@ using namespace mlir::hivm;
 
 namespace {
 
+/// Return true if `user` is nested in the executable body of a loop.
+/// scf.while is emitted for Triton multi-buffer chunk loops; when this pass
+/// runs before AutoBlockify/TileAndBindSubBlock there is no enclosing scf.for,
+/// so only looking for scf.for would reject those users and leave cheap
+/// broadcast/fill/vbrc ops outside the loop.
+static bool isUserInExecutableLoopBody(Operation *user) {
+  for (Operation *parent = user->getParentOp(); parent;
+       parent = parent->getParentOp()) {
+    if (isa<scf::ForOp>(parent))
+      return true;
+
+    if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+      // Only the after region is the loop body; the before region is the
+      // condition and must not receive sinked ops.
+      Region *afterRegion = whileOp.getAfterBody()->getParent();
+      return afterRegion->isAncestor(user->getParentRegion());
+    }
+  }
+  return false;
+}
+
 template <typename OpTy>
 class SinkOpToConsumerInLoop : public OpRewritePattern<OpTy> {
 public:
@@ -63,9 +84,9 @@ public:
         return rewriter.notifyMatchFailure(
             op, "and its user are in the same block, so that we can't sink it");
 
-      auto loopParent = user->template getParentOfType<scf::ForOp>();
-      if (!loopParent)
-        return rewriter.notifyMatchFailure(op, "the user is not in a loop");
+      if (!isUserInExecutableLoopBody(user))
+        return rewriter.notifyMatchFailure(op,
+                                           "the user is not in a loop body");
 
       // For manual VF case, scopeOp will be outlined into VF before ops(fillOp,
       // vbrcOp) are vectorized, so we can't sink these ops into scopeOp. See

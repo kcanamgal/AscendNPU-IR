@@ -369,6 +369,18 @@ static bool flowsToCubeCopy(mlir::Operation *startOp, int maxDepth = 6) {
   return false;
 }
 
+/// Return the innermost enclosing loop of `op`. Both scf.for and scf.while
+/// must be considered: fusing a loop-invariant producer into a while body
+/// recomputes it on every iteration just like it does for a for body.
+static Operation *getInnermostLoop(Operation *op) {
+  for (Operation *parent = op->getParentOp(); parent;
+       parent = parent->getParentOp()) {
+    if (isa<scf::ForOp, scf::WhileOp>(parent))
+      return parent;
+  }
+  return nullptr;
+}
+
 bool ElemwiseOpFuseControlFn(OpOperand *operand, int maxFusedElementwiseOps,
                              const VFStackInfoBuilder &stackInfoBuilder) {
   // Scenerio 1: Add folding with reshape by expansion patterns.
@@ -428,10 +440,12 @@ bool ElemwiseOpFuseControlFn(OpOperand *operand, int maxFusedElementwiseOps,
   if (shouldAvoidBroadcastFusion(producerGen, consumerGen, operand))
     return false;
 
-  // 4. consumer cannot be producer's ancestor, then if the following
-  // is correct, meaning producer & consumer are not under the same for scope.
-  auto consumerFor = consumerOp->getParentOfType<scf::ForOp>();
-  if (!consumerFor)
+  // 4. Do not fuse a loop-invariant producer into the consumer's loop: that
+  // recomputes it on every iteration. scf.while must be treated like scf.for;
+  // otherwise a producer outside the while is fused into the while body and
+  // later vectorized into the consumer VF.
+  Operation *consumerLoop = getInnermostLoop(consumerOp);
+  if (!consumerLoop)
     return true;
   // 5. prevent fusion across synchronization boundaries.
   if (producerOp->getBlock() == consumerOp->getBlock()) {
@@ -463,7 +477,7 @@ bool ElemwiseOpFuseControlFn(OpOperand *operand, int maxFusedElementwiseOps,
     }
   }
 
-  return consumerFor->isAncestor(producerOp);
+  return consumerLoop->isAncestor(producerOp);
 }
 
 static void populateFusionPatterns(RewritePatternSet &patterns,
